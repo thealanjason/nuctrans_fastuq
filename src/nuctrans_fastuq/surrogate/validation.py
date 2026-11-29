@@ -244,7 +244,9 @@ def validation_error(true_y, sim_y, sim_std=None, std_metrics=False,
         sim_y: dict, with an array [mc_valid, n_obs] for each output type.
             surrogate/emulator's outputs for valid_samples.
         sim_std: dict, with an array [mc_valid, n_obs] for each output type.
-            Surrogate/emulator standard deviation
+            Surrogate/emulator standard deviation. An output type that is missing
+            from it, or whose value is None, is skipped by the std-based criteria
+            (norm_error, P95, DS) without affecting any other output type.
         std_metrics: bool
             True to estimate error-based validation criteria. Default is False
         quantiles: percentiles of the output distribution to compare between the
@@ -289,11 +291,9 @@ def validation_error(true_y, sim_y, sim_std=None, std_metrics=False,
 
     for i, key in enumerate(sim_y):
         sm_out = sim_y[key]
-        try:
-            sm_std = sim_std[key]
-        except:
-            sim_std = None
-            std_metrics = False
+
+        sm_std = sim_std.get(key) if isinstance(sim_std, dict) else None
+        do_std = std_metrics and sm_std is not None
 
         t_mat = np.asarray(true_y[key])
         p_mat = np.asarray(sm_out)
@@ -309,7 +309,8 @@ def validation_error(true_y, sim_y, sim_std=None, std_metrics=False,
                 criteria_dict[f'{name}_ci_high'][key] = high
 
         # Norm error, P95, Dawid Score
-        if std_metrics and sim_std is not None:
+        if do_std:
+            sm_std = np.asarray(sm_std)
             upper_ci = p_mat + (1.96 * sm_std)
             lower_ci = p_mat - (1.96 * sm_std)
 
