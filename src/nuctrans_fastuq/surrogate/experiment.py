@@ -34,6 +34,11 @@ from .manifest import (  # noqa: F401  (re-exported)
     manifest_path_for,
     read_manifest,
 )
+from .validation import QUANTILES, check_bootstrap
+
+# Validation criteria settings. 
+VALIDATION_DEFAULT = {"quantiles": list(QUANTILES), "bootstrap": None}
+
 
 def _resolve_surrogate_type(raw_type: str) -> str:
     """Normalize a type string to 'pce', 'gpe', 'gpe_torch' or 'pce_gpe'."""
@@ -406,6 +411,47 @@ class Experiment:
     def seed(self):
         """Seed of the random draws in the training (input moments and bounds)."""
         return int(self.surrogate["seed"])
+
+    @property
+    def validation(self):
+        """Validation criteria settings: quantiles, and the optional bootstrap.
+
+        surrogate:
+          validation:
+            quantiles: [5, 50, 95]
+            bootstrap:            # omit the key entirely for no resampling
+              n_boot: 2000
+              seed: 0
+              level: 95
+              criteria: [r2, q05_error, q50_error, q95_error]   # optional
+
+        The settings are recorded in the manifest, not in surrogate_specs(): a copy of
+        surrogate_specs() elsewhere is hashed into the engine folder name, so adding a
+        key there would orphan the existing engine directories.
+        """
+        block = self.surrogate.get("validation")
+        if not isinstance(block, dict):
+            block = {}
+        unknown = sorted(set(block) - set(VALIDATION_DEFAULT))
+        if unknown:
+            raise ValueError(
+                f"unknown surrogate.validation settings: {unknown} "
+                f"(known: {sorted(VALIDATION_DEFAULT)})"
+            )
+        res = {**VALIDATION_DEFAULT, **block}
+
+        quantiles = res["quantiles"]
+        if isinstance(quantiles, (int, float)):
+            quantiles = [quantiles]
+        quantiles = [float(q) if float(q) % 1 else int(q) for q in quantiles]
+        bad = [q for q in quantiles if not 0 <= float(q) <= 100]
+        if bad:
+            raise ValueError(f"surrogate.validation.quantiles must be in 0-100, got {bad}")
+        res["quantiles"] = quantiles
+
+        # raises on a typo in the bootstrap block, rather than silently doing nothing
+        check_bootstrap(res["bootstrap"], tuple(quantiles))
+        return res
 
     @property
     def surrogate_type(self):

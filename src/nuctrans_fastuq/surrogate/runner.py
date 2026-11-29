@@ -2,6 +2,7 @@
 runner.py - Train a BayesValidRox surrogate on OGS results.
 """
 import json
+import re
 import yaml
 from pathlib import Path
 import warnings
@@ -10,7 +11,7 @@ import time
 
 from . import prepare_data
 from .scaling import fit_scaling, scale_data, descale_data, descale_std
-from .validation import validation_error
+from .validation import QUANTILES, validation_error
 from .engine_io import save_engine
 
 from .data_io import load_and_extract_data
@@ -62,6 +63,49 @@ def _build_summary_lines(method, n_tp, t_elapsed, val_metrics, output_names):
         lines.append(
             f"{out:<20} {r2:>8.4f} {rmse:>12.4e} {pearson_r:>12.4f} {nse:>8.4f} {mean_err:>12.4e} {std_err:>10.4e}"
         )
+
+    lines += _quantile_summary_lines(val_metrics, output_names)
+    return lines
+
+
+def _quantile_summary_lines(val_metrics, output_names):
+    """Second table: the percentile errors, with the bootstrap interval when present.
+
+    Kept apart from the table above rather than widening it: the percentile criteria
+    describe the output distribution (the bounds the forward UQ plots), not the
+    accuracy of individual predictions, and they do not substitute for R².
+    """
+    q_keys = sorted(k for k in val_metrics if re.fullmatch(r"q\d+_error", k))
+    if not q_keys:
+        return []
+    has_ci = any(f"{k}_ci_low" in val_metrics for k in q_keys)
+    width = 26 if has_ci else 13
+
+    lines = ["", "Percentile errors, relative displacement of each bound "
+                 "(mean over observation locations):"]
+    if has_ci:
+        lines.append("  [low, high] = bootstrap interval over the validation samples")
+    header = f"{'Output':<20}" + "".join(f"{k:>{width}}" for k in q_keys)
+    lines.append(header)
+    lines.append("-" * len(header))
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # all-nan output locations
+        for out in output_names:
+            if out not in val_metrics[q_keys[0]]:
+                continue
+            cells = []
+            for k in q_keys:
+                val = np.nanmean(val_metrics[k][out])
+                cell = "-" if not np.isfinite(val) else f"{val * 100:.1f}%"
+                lo_key, hi_key = f"{k}_ci_low", f"{k}_ci_high"
+                if lo_key in val_metrics and out in val_metrics[lo_key]:
+                    lo = np.nanmean(val_metrics[lo_key][out])
+                    hi = np.nanmean(val_metrics[hi_key][out])
+                    if np.isfinite(lo) and np.isfinite(hi):
+                        cell += f" [{lo * 100:.1f},{hi * 100:.1f}]"
+                cells.append(cell)
+            lines.append(f"{out:<20}" + "".join(f"{c:>{width}}" for c in cells))
 
     return lines
 
@@ -122,6 +166,7 @@ def train_surrogate(
     scenario=None,       # scenario name, stored in the engine file
     engine_settings=None,  # settings that define the engine, stored in the engine file
     seed=None,           # seeds the random draws that set the input moments and bounds
+    validation=None,     # validation criteria settings (Experiment.validation)
 ):
     """Load the data, set up the input space and train the surrogate.
 
@@ -305,7 +350,10 @@ def train_surrogate(
             y_pred_phys = y_pred
             y_std_phys = y_std
             valid_y_phys = valid_y
-        val_metrics = validation_error(true_y=valid_y_phys, sim_y=y_pred_phys, sim_std=y_std_phys, std_metrics=True)
+        val_settings = validation or {}
+        val_metrics = validation_error(true_y=valid_y_phys, sim_y=y_pred_phys, sim_std=y_std_phys, std_metrics=True,
+                                       quantiles=val_settings.get("quantiles") or QUANTILES,
+                                       bootstrap=val_settings.get("bootstrap"))
         with open(output_path / "validation_metrics.json", "w", encoding="utf-8") as f:
             json.dump(val_metrics, f, indent=2, default=lambda o: np.asarray(o).tolist())
 
