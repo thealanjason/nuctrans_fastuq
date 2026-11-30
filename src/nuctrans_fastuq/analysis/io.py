@@ -5,6 +5,8 @@ import h5py
 import numpy as np
 import yaml
 
+from .site import resolve_depth
+
 
 def read_uq(path):
     """A propagation or sensitivity file as a flat dict: attributes by name, datasets by path."""
@@ -24,9 +26,11 @@ def depth_labels(data):
     return [f"{z:.2f} m" if np.isfinite(z) else name for z, name in zip(data["axes/depth_z"], data["axes/depth"])]
 
 
-def depth_index(data, depth):
-    """Index and label of a depth given by name or in m (nearest)."""
+def depth_index(data, depth, site=None):
+    """Index and label of a depth given by name or in m (nearest); a name the file lacks (e.g. Host_rock_top) is looked up in `site`."""
     names, z = list(data["axes/depth"]), data["axes/depth_z"]
+    if isinstance(depth, str) and depth not in names and site is not None:
+        depth = resolve_depth(site, depth)
     i = names.index(depth) if isinstance(depth, str) else int(np.abs(z - depth).argmin())
     return i, names[i].replace("_", " ") if np.isnan(z[i]) else f"{z[i]:.0f} m"
 

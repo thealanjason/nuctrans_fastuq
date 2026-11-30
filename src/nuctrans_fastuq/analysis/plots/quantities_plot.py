@@ -7,7 +7,8 @@ import h5py
 import numpy as np
 from matplotlib.ticker import LogLocator, NullFormatter, NullLocator
 
-from .stratigraphy_plot import boundary_key, resolve_depth
+from ..site import boundary_key, resolve_depth
+from .style import GRID, LEGEND_EDGE, OGS, SURROGATE, THRESHOLD
 
 SECONDS_PER_YEAR = 365.25 * 86400.0
 
@@ -32,7 +33,7 @@ def ensemble_from_surrogate(
     factor=1.0,
     unit=None,
     label="Surrogate",
-    color="#2ca02c",
+    color=SURROGATE,
     linestyle="-",
 ):
     """Surrogate output (``output/mean``) at a depth of ``axes/depth_z``/``axes/depth``.
@@ -200,7 +201,7 @@ def ensemble_from_high_fidelity(
     factor=None,
     label="OGS",
     unit="",
-    color="#1f4fd8",
+    color=OGS,
     linestyle="--",
 ):
     """High-fidelity concentration (``quantity='concentration'``) or flux (``'flux'``) at depth ``z``.
@@ -267,7 +268,7 @@ def ensemble_from_leakage(
     factor=None,
     label="OGS",
     unit="",
-    color="#1f4fd8",
+    color=OGS,
     linestyle="--",
 ):
     """Leakage out of one zone: ``kind`` in {'discharged', 'frac_discharged', 'release_rate'}.
@@ -337,6 +338,7 @@ class QuantityPanel:
     xlim: tuple | None = None
     ylim: tuple | None = None
     legend: bool | None = None
+    examples: int = 0  # number of sample curves of the first ensemble, circled at their maximum
     extra: dict = field(default_factory=dict)
 
 
@@ -389,13 +391,25 @@ def plot_quantity(ax, panel, site=None, show_xlabel=True, legend=True):
         )
         all_vals.append(np.concatenate([lo[np.isfinite(lo)], hi[np.isfinite(hi)]]))
 
+    if panel.examples:
+        e = panel.ensembles[0]
+        t, v = np.asarray(e.time, float), np.asarray(e.values, float)
+        if panel.absolute:
+            v = np.abs(v)
+        keep = t > 0 if panel.xscale == "log" else np.ones_like(t, bool)
+        t, v = t[keep], v[:, keep]
+        for k, row in enumerate(v[np.linspace(0, len(v) - 1, panel.examples).astype(int)]):
+            m = np.nanargmax(np.abs(row))
+            ax.plot(t, row, color="0.3", linewidth=0.6, label="Example samples" if k == 0 else None)
+            ax.plot(t[m], row[m], "o", mfc="white", mec="0.3", ms=3, label="Maximum" if k == 0 else None)
+
     thresholds = (
         [] if panel.threshold is None else np.atleast_1d(panel.threshold).tolist()
     )
     for i, th in enumerate(thresholds):
         ax.axhline(
             th,
-            color="#d62a3c",
+            color=THRESHOLD,
             linestyle="--",
             linewidth=1.0,
             label=panel.threshold_label if i == 0 else None,
@@ -460,9 +474,9 @@ def plot_quantity(ax, panel, site=None, show_xlabel=True, legend=True):
     else:
         title = ""
     ax.set_title(title)
-    ax.grid(True, which="major", linewidth=0.4, color="#dddddd")
+    ax.grid(True, which="major", linewidth=0.4, color=GRID)
     if panel.legend if panel.legend is not None else legend:
-        ax.legend(loc="best", frameon=True, framealpha=0.85, edgecolor="#cccccc")
+        ax.legend(loc="best", frameon=True, framealpha=0.85, edgecolor=LEGEND_EDGE)
     return ax
 
 
@@ -480,7 +494,7 @@ class DepthProfile:
 
 
 def depth_profile_from_surrogate(
-    path, time, factor=1.0, unit=None, label="Surrogate", color="#2ca02c", linestyle="-"
+    path, time, factor=1.0, unit=None, label="Surrogate", color=SURROGATE, linestyle="-"
 ):
     """Surrogate output (``output/mean``) over depth (``axes/depth_z``), at the time in ``axes/time`` closest to ``time``.
 
@@ -517,7 +531,7 @@ def depth_profile_from_high_fidelity(
     factor=None,
     label="OGS",
     unit="",
-    color="#1f4fd8",
+    color=OGS,
     linestyle="--",
 ):
     """High-fidelity concentration/flux profile over depth, at the time in the data closest to ``time`` (years).
@@ -645,7 +659,7 @@ def plot_depth_profile(ax, panel, show_ylabel=True, legend=True):
         t = next((p.time for p in panel.profiles if p.time is not None), None)
         title = f"t = {t:g} yr" if t is not None else ""
     ax.set_title(title)
-    ax.grid(True, which="major", linewidth=0.4, color="#dddddd")
+    ax.grid(True, which="major", linewidth=0.4, color=GRID)
     if panel.legend if panel.legend is not None else legend:
-        ax.legend(loc="best", frameon=True, framealpha=0.85, edgecolor="#cccccc")
+        ax.legend(loc="best", frameon=True, framealpha=0.85, edgecolor=LEGEND_EDGE)
     return ax

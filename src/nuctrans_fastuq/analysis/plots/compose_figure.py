@@ -14,29 +14,10 @@ from .quantities_plot import (
     plot_depth_profile,
     plot_quantity,
 )
-from .stratigraphy_plot import (
-    DEFAULT_HOST_CATEGORY,
-    Site,
-    lithology_handles,
-    plot_stratigraphy,
-    resolve_depth,
-)
+from .style import FONT_RC
+from ..site import Site, resolve_depth
+from .stratigraphy_plot import DEFAULT_HOST_CATEGORY, lithology_handles, plot_stratigraphy
 
-FONT_RC = {
-    "font.size": 7,
-    "font.family": "sans-serif",
-    "font.sans-serif": ["Arial", "Helvetica", "DejaVu Sans"],
-    "axes.titlesize": 7,
-    "axes.labelsize": 7,
-    "legend.fontsize": 6,
-    "xtick.labelsize": 6,
-    "ytick.labelsize": 6,
-    "axes.linewidth": 0.6,
-    "xtick.major.width": 0.6,
-    "ytick.major.width": 0.6,
-    "pdf.fonttype": 42,
-    "svg.fonttype": "none",
-}
 
 MM_PER_INCH = 25.4
 

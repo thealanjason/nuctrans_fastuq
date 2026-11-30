@@ -3,11 +3,11 @@
 `map_data/categories.geojson` and `map_data/outlines.geojson` are an unmodified export of the
 GIS data provided at <https://www.bge.de/de/endlagersuche/unterlagen/zwischenbericht-teilgebiete/>
 (Teilgebiete, Stand 2026) and of the German state boundaries (BKG VG250), exported to GeoJSON in
-lon/lat (EPSG:4326, all attribute fields). sitefig only supports lon/lat map data -- `load_map()`
+lon/lat (EPSG:4326, all attribute fields). the map plots only support lon/lat map data -- `load_map()`
 checks each file's coordinate range and raises a clear error if it falls outside lon/lat (e.g. a
 projected CRS such as UTM) instead of silently drawing a wrong map. Displaying lon/lat degrees
 without distortion (1° of longitude covers less ground distance than 1° of latitude away from the
-equator) is handled by `sitefig.map_plot.map_aspect()`, applied automatically wherever the map is
+equator) is handled by `map_plot.map_aspect()`, applied automatically wherever the map is
 drawn.
 
 The three map categories group features by their `Wirtsgestein` (host-rock type) attribute — an
