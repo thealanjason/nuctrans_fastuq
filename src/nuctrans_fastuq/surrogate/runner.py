@@ -35,8 +35,8 @@ def _get_unique_path(base_path):
         counter += 1
 
 
-def _build_summary_lines(method, n_tp, t_elapsed, val_metrics, output_names):
-    """Lines for training_summary.txt."""
+def _build_summary_lines(method, n_tp, t_elapsed, val_metrics, output_names, times=None):
+    """Lines for training_summary.txt. times: the time steps, to label the columns of the clip report."""
     lines = [
         f"Method          : {method}",
         f"Training points : {n_tp}",
@@ -64,15 +64,24 @@ def _build_summary_lines(method, n_tp, t_elapsed, val_metrics, output_names):
             f"{out:<20} {r2:>8.4f} {rmse:>12.4e} {pearson_r:>12.4f} {nse:>8.4f} {mean_err:>12.4e} {std_err:>10.4e}"
         )
 
-    if 'clipped_below' in val_metrics:  # log scaling only
-        lines.append(f"\nValidation predictions clipped to the training range (log scaling, "
-                     f"margin {LOG_CLIP_MARGIN:g} log units above the maximum):")
-        header = f"{'Output':<20} {'Below':>8} {'Above':>8}"
-        lines += [header, "-" * len(header)]
+    # clip report (log scaling only): per output and time step
+    if 'clipped_below' not in val_metrics:  # linear scalings: nothing is clipped
+        return lines
+    lines.append("\nValidation predictions clipped to the training range: fraction of the validation runs, "
+                 "per output (rows) and time step (columns), not averaged.")
+    titles = {"below": "Below the training minimum (raised to it)",
+              "above": f"Above the training maximum + {LOG_CLIP_MARGIN:g} log units (lowered to it)"}
+    for side in ("below", "above"):
+        table = val_metrics[f"clipped_{side}"]
+        n_t = max((np.size(v) for v in table.values()), default=0)
+        times_ok = times is not None and np.size(times) == n_t
+        labels = [f"t={t:g}" for t in np.ravel(times)] if times_ok else [f"t[{i}]" for i in range(n_t)]
+        w = max([8] + [len(label) for label in labels])
+        header = f"{'Output':<20}" + "".join(f" {label:>{w}}" for label in labels)
+        lines += ["", f"{titles[side]}:", header, "-" * len(header)]
         for out in output_names:
-            if out in val_metrics['clipped_below']:
-                lines.append(f"{out:<20} {val_metrics['clipped_below'][out]:>8.2%} "
-                             f"{val_metrics['clipped_above'][out]:>8.2%}")
+            if out in table:
+                lines.append(f"{out:<20}" + "".join(f" {v:>{w}.2%}" for v in np.atleast_1d(table[out])))
 
     return lines
 
@@ -320,9 +329,8 @@ def train_surrogate(
             y_std_phys = y_std
             valid_y_phys = valid_y
         val_metrics = validation_error(true_y=valid_y_phys, sim_y=y_pred_phys, sim_std=y_std_phys, std_metrics=True)
-        if clipped:  # fraction of the [run, time] predictions per output
-            val_metrics['clipped_below'] = {k: below for k, (below, _) in clipped.items()}
-            val_metrics['clipped_above'] = {k: above for k, (_, above) in clipped.items()}
+        for side, fractions in clipped.items():  # {output: [time]}, the fraction of the validation runs
+            val_metrics[f'clipped_{side}'] = fractions
         with open(output_path / "validation_metrics.json", "w", encoding="utf-8") as f:
             json.dump(val_metrics, f, indent=2, default=lambda o: np.asarray(o).tolist())
 
@@ -331,7 +339,8 @@ def train_surrogate(
                     or str(getattr(engine.meta_model, '_kernel_type', '') or ''))
     method_str   = f"{getattr(engine.meta_model, 'meta_model_type', 'PCE')} / {_reg_str}"
     n_tp         = engine.exp_design.x.shape[0]
-    lines        = _build_summary_lines(method_str, n_tp, t_elapsed, val_metrics, engine.out_names)
+    lines        = _build_summary_lines(method_str, n_tp, t_elapsed, val_metrics, engine.out_names,
+                                        times=t_values_array)
     if verbose:
         print("\n".join(lines))
     summary_path = _get_unique_path(output_path / "training_summary.txt")

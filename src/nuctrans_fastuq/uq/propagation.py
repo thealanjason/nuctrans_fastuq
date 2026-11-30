@@ -48,7 +48,7 @@ def check_settings(settings):
 
 def propagate(engine, n_samples, seed, sampling_method="random"):
     """Sample the inputs and evaluate the surrogate: X [sample, param], mean and std [sample, time, depth], and
-    clipped {"below": [depth], "above": [depth]}, the fraction of predictions clipped to the training range
+    clipped {"below": [time, depth], "above": [time, depth]}, the fraction of predictions clipped to the training range
     (log scaling only, else 0)."""
     np.random.seed(seed)  # chaospy draws from the global numpy generator
     x = np.asarray(engine.exp_design.generate_samples(n_samples, sampling_method), dtype=float)
@@ -61,8 +61,10 @@ def propagate(engine, n_samples, seed, sampling_method="random"):
         mean = clip_scaled(mean, config, train_range)  # log: no overshoot above the training range
         mean, std = descale_prediction(mean, std, config)
     stack = lambda res: np.stack([np.asarray(res[d], dtype=float) for d in engine.out_names], axis=-1)  # noqa: E731
-    below, above = np.array([fractions.get(d, (0.0, 0.0)) for d in engine.out_names]).reshape(-1, 2).T
-    return x, stack(mean), stack(std), {"below": below, "above": above}
+    mean, std = stack(mean), stack(std)
+    clipped = {side: stack(fractions[side]) if side in fractions else np.zeros(mean.shape[1:])
+               for side in ("below", "above")}
+    return x, mean, std, clipped
 
 
 def write_propagation(engine, path, header, settings):
@@ -94,8 +96,8 @@ def write_propagation(engine, path, header, settings):
             out = f.create_group("output")
             for name, data in (("mean", mean), ("std", std)):
                 _dataset(out, name, data, ["sample", "time", "depth"], compression="gzip", compression_opts=4)
-            for side in ("below", "above"):  # fraction of the [sample, time] predictions per depth
-                _dataset(out, f"clipped_{side}", clipped[side], ["depth"])
+            for side in ("below", "above"):  # fraction of the samples, per time step and depth
+                _dataset(out, f"clipped_{side}", clipped[side], ["time", "depth"])
         os.replace(tmp, path)
     except BaseException:
         tmp.unlink(missing_ok=True)
@@ -112,12 +114,20 @@ def main():
 
     with open(args.config, "r", encoding="utf-8") as f:
         settings = yaml.safe_load(f) or {}
-    clipped = write_propagation(load_engine(args.engine), args.output, read_header(args.engine), settings)
+    engine = load_engine(args.engine)
+    clipped = write_propagation(engine, args.output, read_header(args.engine), settings)
     print(f"wrote {args.output}")
-    # every depth has the same number of predictions, so the mean over depths is the overall fraction
-    print(f"predictions clipped to the training range: {clipped['below'].mean():.2%} below, "
-          f"{clipped['above'].mean():.2%} above (worst depth: {clipped['below'].max():.2%}, "
-          f"{clipped['above'].max():.2%})")
+    # per (time, depth) cell: how many cells were clipped and the worst one
+    times = np.ravel(engine.exp_design.x_values)
+    for side, frac in clipped.items():
+        n = int(np.count_nonzero(frac))
+        if n == 0:
+            print(f"predictions {side} the training range (clipped): none")
+            continue
+        it, iz = np.unravel_index(np.argmax(frac), frac.shape)
+        print(f"predictions {side} the training range (clipped): in {n} of {frac.size} (time, depth) cells, "
+              f"worst {frac[it, iz]:.2%} of the samples at t={float(times[it]):g}, "
+              f"depth {engine.out_names[iz]} (full table: output/clipped_{side})")
 
 
 if __name__ == "__main__":

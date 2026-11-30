@@ -195,13 +195,14 @@ def clip_scaled(data, config, train_range, margin=LOG_CLIP_MARGIN):
 
 
 def clipped_fraction(data, config, train_range, margin=LOG_CLIP_MARGIN):
-    """What clip_scaled changes in the scaled predictions {key: array}: {key: (below, above)}.
+    """What clip_scaled changes in the scaled predictions {key: array(n_samples, n_times)}.
 
-    below: the fraction under the training minimum, above: over the training maximum + margin. Call it before
-    clip_scaled. Empty for the linear scalings, which are not clipped. A large fraction means the surrogate
-    extrapolates there, and the margin shapes the result.
+    {"below": {key: array(n_times)}, "above": {key: array(n_times)}}: per key and time step, the
+    fraction of the samples under the training minimum (below) or over the training maximum + margin (above).
+    Call it before clip_scaled. Empty for the linear scalings, which are not clipped.
     """
     if config is None or config.get("type") != "log":
         return {}
     lo, hi = train_range[0], train_range[1] + margin
-    return {k: (float(np.mean(np.asarray(v) < lo)), float(np.mean(np.asarray(v) > hi))) for k, v in data.items()}
+    return {"below": {k: np.mean(np.asarray(v) < lo, axis=0) for k, v in data.items()},
+            "above": {k: np.mean(np.asarray(v) > hi, axis=0) for k, v in data.items()}}

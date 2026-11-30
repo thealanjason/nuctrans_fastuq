@@ -188,15 +188,21 @@ def test_clip_scaled_log_limits_to_training_range_plus_margin():
     assert clip_scaled(hi + 40.0, cfg, (lo, hi)) == hi + 1.0  # a float works too
 
 
-def test_clipped_fraction_counts_what_clip_scaled_changes():
+def test_clipped_fraction_counts_what_clip_scaled_changes_per_time_step():
+    """[sample, time] predictions: the fraction of the samples, per output and time step (not averaged)."""
     from nuctrans_fastuq.surrogate.scaling import clip_scaled, clipped_fraction
     cfg = fit_scaling(_outputs(), "log")
     lo, hi = 0.0, 10.0
-    pred = {"a": np.array([[-1.0, 0.0, 5.0, 11.0]]), "b": np.array([[1.0, 2.0], [3.0, 12.0]])}
+    pred = {"a": np.array([[-1.0, 0.0, 5.0, 11.0]]), "b": np.array([[1.0, -2.0], [3.0, 12.0]])}
     got = clipped_fraction(pred, cfg, (lo, hi), margin=1.0)
-    assert got == {"a": (0.25, 0.0), "b": (0.0, 0.25)}  # 11 is inside hi + margin, 12 is not
-    changed = {k: np.mean(clip_scaled(v, cfg, (lo, hi), margin=1.0) != v) for k, v in pred.items()}
-    assert changed == {k: sum(f) for k, f in got.items()}
+
+    np.testing.assert_array_equal(got["above"]["a"], [0, 0, 0, 0])  # 11 is inside hi + margin
+    np.testing.assert_array_equal(got["above"]["b"], [0, 0.5])  # 12 is not
+    np.testing.assert_array_equal(got["below"]["a"], [1, 0, 0, 0])
+    np.testing.assert_array_equal(got["below"]["b"], [0, 0.5])
+    for k, v in pred.items():
+        changed = np.mean(clip_scaled(v, cfg, (lo, hi), margin=1.0) != v, axis=0)
+        np.testing.assert_array_equal(changed, sum(got[side][k] for side in got))
 
 
 @pytest.mark.parametrize("kind", ["div_by_max", "standardize", "minmax", None])
@@ -213,10 +219,19 @@ def test_training_summary_shows_the_clipped_fractions():
     without = "\n".join(_build_summary_lines("PCE", 10, 1.0, metrics, ["-10.0"]))
     assert "clipped" not in without  # linear scalings: no clipping, no section
 
-    metrics.update(clipped_below={"-10.0": 0.0}, clipped_above={"-10.0": 1 / 6})
-    lines = _build_summary_lines("PCE", 10, 1.0, metrics, ["-10.0"])
-    assert "clipped to the training range" in "\n".join(lines)
-    assert lines[-1].split() == ["-10.0", "0.00%", "16.67%"]
+    metrics.update(clipped_below={"-10.0": np.array([0.0, 0.5])}, clipped_above={"-10.0": np.array([1 / 6, 0.0])})
+    lines = _build_summary_lines("PCE", 10, 1.0, metrics, ["-10.0"], times=np.array([5e4, 2e5]))
+    text = "\n".join(lines)
+    assert "clipped to the training range" in text
+    below, above = text.index("Below the training minimum"), text.index("Above the training maximum")
+    assert below < above
+    clip = lines[next(i for i, line in enumerate(lines) if "clipped to the training range" in line):]
+    rows = [line.split() for line in clip if line.startswith(("Output", "-10.0"))]
+    assert rows == [["Output", "t=50000", "t=200000"], ["-10.0", "0.00%", "50.00%"],  # one column per time step
+                    ["Output", "t=50000", "t=200000"], ["-10.0", "16.67%", "0.00%"]]
+
+    text = "\n".join(_build_summary_lines("PCE", 10, 1.0, metrics, ["-10.0"]))
+    assert "t[0]" in text  # no times given: the columns are numbered
 
 
 @pytest.mark.parametrize("kind", ["div_by_max", "standardize", "minmax", None])
@@ -225,3 +240,4 @@ def test_clip_scaled_leaves_linear_scalings_alone(kind):
     cfg = fit_scaling(_outputs(), kind) if kind else None
     x = {"a": np.array([-100.0, 100.0])}
     assert clip_scaled(x, cfg, (0.0, 1.0))["a"] is x["a"]
+
