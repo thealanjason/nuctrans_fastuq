@@ -2,6 +2,7 @@
 runner.py - Train a BayesValidRox surrogate on OGS results.
 """
 import json
+import re
 import yaml
 from pathlib import Path
 import warnings
@@ -11,7 +12,7 @@ import time
 from . import prepare_data
 from .scaling import (fit_scaling, scale_data, descale_data, descale_prediction, clip_scaled, clipped_fraction,
                       scaled_range, LOG_CLIP_MARGIN)
-from .validation import validation_error
+from .validation import QUANTILES, validation_error
 from .engine_io import save_engine
 
 from .data_io import load_and_extract_data
@@ -47,7 +48,8 @@ def _build_summary_lines(method, n_tp, t_elapsed, val_metrics, output_names, tim
         return lines
 
     lines.append("\nValidation metrics (mean over observation locations):")
-    header = f"{'Output':<20} {'R2':>8} {'RMSE':>12} {'Pearson-R':>12} {'NSE':>8} {'Mean Err':>12} {'Std Err':>10}"
+    header = (f"{'Output':<20} {'R2':>8} {'RMSE':>12} {'nRMSE':>9} {'Pearson-R':>12} "
+              f"{'NSE':>8} {'Mean Err':>12} {'Std Err':>10}")
     lines.append(header)
     lines.append("-" * len(header))
     for out in output_names:
@@ -60,15 +62,30 @@ def _build_summary_lines(method, n_tp, t_elapsed, val_metrics, output_names, tim
         # nanmean: early time steps have zero concentration, so these are nan there
         mean_err  = np.nanmean(val_metrics['mean_error'][out])
         std_err   = np.nanmean(val_metrics['std_error'][out])
+        # nRMSE is relative to the mean, so it is undefined wherever that mean is ~0
+        nrmse     = np.nanmean(val_metrics['nrmse'][out]) if 'nrmse' in val_metrics else np.nan
+        nrmse_str = "-" if not np.isfinite(nrmse) else f"{nrmse * 100:.1f}%"
         lines.append(
-            f"{out:<20} {r2:>8.4f} {rmse:>12.4e} {pearson_r:>12.4f} {nse:>8.4f} {mean_err:>12.4e} {std_err:>10.4e}"
+            f"{out:<20} {r2:>8.4f} {rmse:>12.4e} {nrmse_str:>9} {pearson_r:>12.4f} "
+            f"{nse:>8.4f} {mean_err:>12.4e} {std_err:>10.4e}"
         )
 
-    # clip report (log scaling only): per output and time step
+    lines += _quantile_summary_lines(val_metrics, output_names)
+    lines += _bounds_summary_lines(val_metrics, output_names)
+    lines += _std_summary_lines(val_metrics, output_names)
+    lines += _clip_summary_lines(val_metrics, output_names, times)
+    return lines
+
+
+def _clip_summary_lines(val_metrics, output_names, times=None):
+    """Last tables (log scaling only): the fraction of validation predictions clipped to the training range.
+
+    Per output (rows) and time step (columns), not averaged. Empty for the linear scalings, which are not clipped.
+    """
     if 'clipped_below' not in val_metrics:  # linear scalings: nothing is clipped
-        return lines
-    lines.append("\nValidation predictions clipped to the training range: fraction of the validation runs, "
-                 "per output (rows) and time step (columns), not averaged.")
+        return []
+    lines = ["", "Validation predictions clipped to the training range: fraction of the validation runs, "
+                 "per output (rows) and time step (columns), not averaged."]
     titles = {"below": "Below the training minimum (raised to it)",
               "above": f"Above the training maximum + {LOG_CLIP_MARGIN:g} log units (lowered to it)"}
     for side in ("below", "above"):
@@ -82,6 +99,143 @@ def _build_summary_lines(method, n_tp, t_elapsed, val_metrics, output_names, tim
         for out in output_names:
             if out in table:
                 lines.append(f"{out:<20}" + "".join(f" {v:>{w}.2%}" for v in np.atleast_1d(table[out])))
+    return lines
+
+
+def _quantile_summary_lines(val_metrics, output_names):
+    """Second table: the percentile errors, with the bootstrap interval when present.
+
+    Kept apart from the table above rather than widening it: the percentile criteria
+    describe the output distribution (the bounds the forward UQ plots), not the
+    accuracy of individual predictions, and they do not substitute for R².
+    """
+    q_keys = sorted(k for k in val_metrics if re.fullmatch(r"q\d+_error", k))
+    if not q_keys:
+        return []
+    has_ci = any(f"{k}_ci_low" in val_metrics for k in q_keys)
+    width = 26 if has_ci else 13
+
+    lines = ["", "Percentile errors, relative displacement of each bound "
+                 "(mean over observation locations):"]
+    if has_ci:
+        lines.append("  [low, high] = bootstrap interval over the validation samples")
+    header = f"{'Output':<20}" + "".join(f"{k:>{width}}" for k in q_keys)
+    lines.append(header)
+    lines.append("-" * len(header))
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # all-nan output locations
+        for out in output_names:
+            if out not in val_metrics[q_keys[0]]:
+                continue
+            cells = []
+            for k in q_keys:
+                val = np.nanmean(val_metrics[k][out])
+                cell = "-" if not np.isfinite(val) else f"{val * 100:.1f}%"
+                lo_key, hi_key = f"{k}_ci_low", f"{k}_ci_high"
+                if lo_key in val_metrics and out in val_metrics[lo_key]:
+                    lo = np.nanmean(val_metrics[lo_key][out])
+                    hi = np.nanmean(val_metrics[hi_key][out])
+                    if np.isfinite(lo) and np.isfinite(hi):
+                        cell += f" [{lo * 100:.1f},{hi * 100:.1f}]"
+                cells.append(cell)
+            lines.append(f"{out:<20}" + "".join(f"{c:>{width}}" for c in cells))
+
+    return lines
+
+
+def _quantiles_in(val_metrics, prefix):
+    """The quantiles present in val_metrics under keys like 'hf_q95', sorted."""
+    found = []
+    for key in val_metrics:
+        match = re.fullmatch(rf"{prefix}_q(\d+)", key)
+        if match:
+            found.append(int(match.group(1)))
+    return sorted(found)
+
+
+def _bounds_summary_lines(val_metrics, output_names):
+    """Third table: each bound in physical units, and which way the surrogate moved it.
+
+    `signed` is averaged the same way as the corresponding qXX_error, so the two are
+    directly comparable: |signed| close to qXX_error means the displacement is
+    systematic across output locations, while |signed| much smaller means the bound is
+    displaced in different directions at different locations.
+    """
+    qs = _quantiles_in(val_metrics, "hf")
+    if not qs:
+        return []
+
+    lines = ["", "Distribution bounds in physical units (mean over observation locations):",
+             "  signed = (surrogate - simulator) / |simulator|, negative = surrogate bound too low"]
+    header = f"{'Output':<20} {'q':>4} {'simulator':>13} {'surrogate':>13} {'signed':>9}"
+    lines.append(header)
+    lines.append("-" * len(header))
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # all-nan output locations
+        for out in output_names:
+            if out not in val_metrics[f"hf_q{qs[0]:02d}"]:
+                continue
+            for q in qs:
+                hf = np.asarray(val_metrics[f"hf_q{q:02d}"][out], dtype=float)
+                sg = np.asarray(val_metrics[f"sg_q{q:02d}"][out], dtype=float)
+                with np.errstate(divide='ignore', invalid='ignore'):
+                    rel = np.where(np.abs(hf) > 0, (sg - hf) / np.abs(hf), np.nan)
+                signed = np.nanmean(rel)
+                signed_str = "-" if not np.isfinite(signed) else f"{signed * 100:+.1f}%"
+                lines.append(f"{out:<20} {q:>4d} {np.nanmean(hf):>13.4e} "
+                             f"{np.nanmean(sg):>13.4e} {signed_str:>9}")
+    return lines
+
+
+# name, format, and what it means; only written when the criterion was computed.
+# DS (the Dawid-Sebastiani score) is deliberately left out: it is still computed and
+# still written to validation_metrics.json, but it is an unbounded score with no
+# reference value, so a column of it in a glance-level table invites misreading.
+_STD_CRITERIA = (
+    ("P95", "{:>10.3f}",
+     "fraction of simulator values inside the surrogate's +/-1.96 sigma band, ideal 0.95"),
+    ("norm_error", "{:>12.4g}",
+     "mean squared error in units of the surrogate's own sigma, ideal around 1"),
+)
+
+
+def _std_summary_lines(val_metrics, output_names):
+    """Fourth table: the criteria that use the surrogate's own predicted sigma.
+
+    These are the only criteria here that test the surrogate's predictive uncertainty
+    rather than just its mean prediction, so they are what says whether that sigma is
+    calibrated. They exist only when the surrogate returns a predictive standard
+    deviation: a regression method that returns none (for example plain OLS) gives a
+    sigma of zero, which shows up as P95 near 0 and a non-finite norm_error.
+    """
+    present = [(name, fmt, doc) for name, fmt, doc in _STD_CRITERIA
+               if val_metrics.get(name)]
+    if not present:
+        return []
+
+    lines = ["", "Predictive-uncertainty criteria (mean over observation locations):"]
+    lines += [f"  {name:<11}= {doc}" for name, _, doc in present]
+    header = f"{'Output':<20}" + "".join(
+        f"{name:>12}" if name != "P95" else f"{name:>10}" for name, _, _ in present)
+    lines.append(header)
+    lines.append("-" * len(header))
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # all-nan output locations
+        for out in output_names:
+            # an output whose std array was missing is absent from these, but keeps
+            # every other criterion, so it is skipped here rather than in the caller
+            if not any(out in val_metrics[name] for name, _, _ in present):
+                continue
+            cells = []
+            for name, fmt, _ in present:
+                if out not in val_metrics[name]:
+                    cells.append(f"{'-':>12}" if name != "P95" else f"{'-':>10}")
+                    continue
+                cells.append(fmt.format(np.nanmean(val_metrics[name][out])))
+            lines.append(f"{out:<20}" + "".join(cells))
 
     return lines
 
@@ -142,6 +296,7 @@ def train_surrogate(
     scenario=None,       # scenario name, stored in the engine file
     engine_settings=None,  # settings that define the engine, stored in the engine file
     seed=None,           # seeds the random draws that set the input moments and bounds
+    validation=None,     # validation criteria settings (Experiment.validation)
 ):
     """Load the data, set up the input space and train the surrogate.
 
@@ -328,7 +483,10 @@ def train_surrogate(
             y_pred_phys = y_pred
             y_std_phys = y_std
             valid_y_phys = valid_y
-        val_metrics = validation_error(true_y=valid_y_phys, sim_y=y_pred_phys, sim_std=y_std_phys, std_metrics=True)
+        val_settings = validation or {}
+        val_metrics = validation_error(true_y=valid_y_phys, sim_y=y_pred_phys, sim_std=y_std_phys, std_metrics=True,
+                                       quantiles=val_settings.get("quantiles") or QUANTILES,
+                                       bootstrap=val_settings.get("bootstrap"))
         for side, fractions in clipped.items():  # {output: [time]}, the fraction of the validation runs
             val_metrics[f'clipped_{side}'] = fractions
         with open(output_path / "validation_metrics.json", "w", encoding="utf-8") as f:

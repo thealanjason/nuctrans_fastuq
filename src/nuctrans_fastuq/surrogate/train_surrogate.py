@@ -77,6 +77,7 @@ def main():
         engine_path=exp.engine_path,
         scenario=exp.scenario,
         engine_settings=exp.surrogate_specs(),
+        validation=exp.validation,
         verbose=True,
     )
 
@@ -92,6 +93,7 @@ def main():
         "n_nodes": (exp.n_nodes if exp.n_nodes is not None else len(engine.out_names)),
         "z_resolved": list(engine.out_names),
         "qoi": exp.qoi,
+        "validation": exp.validation,
         "z_interest": exp.z_interest,
         "t_interest": exp.t_interest,
         "n_init": exp.n_init,
