@@ -2,7 +2,7 @@
 
 Two groups of criteria, answering different questions:
 
-  point-wise    rmse, mse, r2, nse, pearson_r
+  point-wise    rmse, nrmse, mse, r2, nse, pearson_r
                 how close each individual prediction is to its simulator value.
 
   distributional
@@ -34,7 +34,7 @@ QUANTILES = (5, 50, 95)
 # pearson_r is left out on purpose: it is computed in a python loop over the output
 # locations, so resampling it costs n_boot * n_obs corrcoef calls and would dominate
 # the runtime. mse is left out as redundant with rmse.
-_BASE_BOOTSTRAP_CRITERIA = ("r2", "nse", "rmse", "mean_error", "std_error")
+_BASE_BOOTSTRAP_CRITERIA = ("r2", "nse", "rmse", "nrmse", "mean_error", "std_error")
 
 _BOOTSTRAP_KEYS = ("n_boot", "seed", "level", "criteria")
 
@@ -54,7 +54,7 @@ def _safe_div(num, den, tol):
 
 def point_metric_names(quantiles=QUANTILES):
     """Every name point_metrics produces, for validating a bootstrap criteria list."""
-    names = ["rmse", "mse", "r2", "nse", "mean_error", "std_error", "pearson_r"]
+    names = ["rmse", "nrmse", "mse", "r2", "nse", "mean_error", "std_error", "pearson_r"]
     for q in quantiles:
         names += [f"hf_q{q:02d}", f"sg_q{q:02d}", f"q{q:02d}_error"]
     return names
@@ -95,6 +95,7 @@ def point_metrics(t_mat, p_mat, quantiles=QUANTILES, with_pearson=True):
     # RMSE & MSE
     out['rmse'] = np.sqrt(np.mean(res ** 2, axis=0))
     out['mse'] = np.mean(res ** 2, axis=0)
+    out['nrmse'] = _safe_div(out['rmse'], mean_t, mean_tol)
 
     # R2 & NSE: only defined where true data has meaningful variance
     valid_var = var_t > var_tol
@@ -114,10 +115,6 @@ def point_metrics(t_mat, p_mat, quantiles=QUANTILES, with_pearson=True):
 
     # Percentile errors: the bounds the forward UQ plots, compared over the SAME
     # validation inputs, so the randomness of which inputs were drawn cancels.
-    # The bounds themselves are kept too: comparing a bound against a threshold needs
-    # its value in physical units, and hf vs sg shows which way the bound moved (a
-    # bound that is too low flatters a "below threshold" verdict, too high is
-    # conservative), which the absolute error hides.
     for q in quantiles:
         q_t = np.percentile(t_mat, q, axis=0)
         q_p = np.percentile(p_mat, q, axis=0)
@@ -267,6 +264,7 @@ def validation_error(true_y, sim_y, sim_std=None, std_metrics=False,
     boot = check_bootstrap(bootstrap, quantiles)
 
     criteria_dict = {'rmse': dict(),
+                        'nrmse': dict(),
                         'mse': dict(),
                         'nse': dict(),
                         'r2': dict(),

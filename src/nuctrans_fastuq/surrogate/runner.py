@@ -47,7 +47,8 @@ def _build_summary_lines(method, n_tp, t_elapsed, val_metrics, output_names):
         return lines
 
     lines.append("\nValidation metrics (mean over observation locations):")
-    header = f"{'Output':<20} {'R2':>8} {'RMSE':>12} {'Pearson-R':>12} {'NSE':>8} {'Mean Err':>12} {'Std Err':>10}"
+    header = (f"{'Output':<20} {'R2':>8} {'RMSE':>12} {'nRMSE':>9} {'Pearson-R':>12} "
+              f"{'NSE':>8} {'Mean Err':>12} {'Std Err':>10}")
     lines.append(header)
     lines.append("-" * len(header))
     for out in output_names:
@@ -60,11 +61,17 @@ def _build_summary_lines(method, n_tp, t_elapsed, val_metrics, output_names):
         # nanmean: early time steps have zero concentration, so these are nan there
         mean_err  = np.nanmean(val_metrics['mean_error'][out])
         std_err   = np.nanmean(val_metrics['std_error'][out])
+        # nRMSE is relative to the mean, so it is undefined wherever that mean is ~0
+        nrmse     = np.nanmean(val_metrics['nrmse'][out]) if 'nrmse' in val_metrics else np.nan
+        nrmse_str = "-" if not np.isfinite(nrmse) else f"{nrmse * 100:.1f}%"
         lines.append(
-            f"{out:<20} {r2:>8.4f} {rmse:>12.4e} {pearson_r:>12.4f} {nse:>8.4f} {mean_err:>12.4e} {std_err:>10.4e}"
+            f"{out:<20} {r2:>8.4f} {rmse:>12.4e} {nrmse_str:>9} {pearson_r:>12.4f} "
+            f"{nse:>8.4f} {mean_err:>12.4e} {std_err:>10.4e}"
         )
 
     lines += _quantile_summary_lines(val_metrics, output_names)
+    lines += _bounds_summary_lines(val_metrics, output_names)
+    lines += _std_summary_lines(val_metrics, output_names)
     return lines
 
 
@@ -106,6 +113,102 @@ def _quantile_summary_lines(val_metrics, output_names):
                         cell += f" [{lo * 100:.1f},{hi * 100:.1f}]"
                 cells.append(cell)
             lines.append(f"{out:<20}" + "".join(f"{c:>{width}}" for c in cells))
+
+    return lines
+
+
+def _quantiles_in(val_metrics, prefix):
+    """The quantiles present in val_metrics under keys like 'hf_q95', sorted."""
+    found = []
+    for key in val_metrics:
+        match = re.fullmatch(rf"{prefix}_q(\d+)", key)
+        if match:
+            found.append(int(match.group(1)))
+    return sorted(found)
+
+
+def _bounds_summary_lines(val_metrics, output_names):
+    """Third table: each bound in physical units, and which way the surrogate moved it.
+
+    `signed` is averaged the same way as the corresponding qXX_error, so the two are
+    directly comparable: |signed| close to qXX_error means the displacement is
+    systematic across output locations, while |signed| much smaller means the bound is
+    displaced in different directions at different locations.
+    """
+    qs = _quantiles_in(val_metrics, "hf")
+    if not qs:
+        return []
+
+    lines = ["", "Distribution bounds in physical units (mean over observation locations):",
+             "  signed = (surrogate - simulator) / |simulator|, negative = surrogate bound too low"]
+    header = f"{'Output':<20} {'q':>4} {'simulator':>13} {'surrogate':>13} {'signed':>9}"
+    lines.append(header)
+    lines.append("-" * len(header))
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # all-nan output locations
+        for out in output_names:
+            if out not in val_metrics[f"hf_q{qs[0]:02d}"]:
+                continue
+            for q in qs:
+                hf = np.asarray(val_metrics[f"hf_q{q:02d}"][out], dtype=float)
+                sg = np.asarray(val_metrics[f"sg_q{q:02d}"][out], dtype=float)
+                with np.errstate(divide='ignore', invalid='ignore'):
+                    rel = np.where(np.abs(hf) > 0, (sg - hf) / np.abs(hf), np.nan)
+                signed = np.nanmean(rel)
+                signed_str = "-" if not np.isfinite(signed) else f"{signed * 100:+.1f}%"
+                lines.append(f"{out:<20} {q:>4d} {np.nanmean(hf):>13.4e} "
+                             f"{np.nanmean(sg):>13.4e} {signed_str:>9}")
+    return lines
+
+
+# name, format, and what it means; only written when the criterion was computed.
+# DS (the Dawid-Sebastiani score) is deliberately left out: it is still computed and
+# still written to validation_metrics.json, but it is an unbounded score with no
+# reference value, so a column of it in a glance-level table invites misreading.
+_STD_CRITERIA = (
+    ("P95", "{:>10.3f}",
+     "fraction of simulator values inside the surrogate's +/-1.96 sigma band, ideal 0.95"),
+    ("norm_error", "{:>12.4g}",
+     "mean squared error in units of the surrogate's own sigma, ideal around 1"),
+)
+
+
+def _std_summary_lines(val_metrics, output_names):
+    """Fourth table: the criteria that use the surrogate's own predicted sigma.
+
+    These are the only criteria here that test the surrogate's predictive uncertainty
+    rather than just its mean prediction, so they are what says whether that sigma is
+    calibrated. They exist only when the surrogate returns a predictive standard
+    deviation: a regression method that returns none (for example plain OLS) gives a
+    sigma of zero, which shows up as P95 near 0 and a non-finite norm_error.
+    """
+    present = [(name, fmt, doc) for name, fmt, doc in _STD_CRITERIA
+               if val_metrics.get(name)]
+    if not present:
+        return []
+
+    lines = ["", "Predictive-uncertainty criteria (mean over observation locations):"]
+    lines += [f"  {name:<11}= {doc}" for name, _, doc in present]
+    header = f"{'Output':<20}" + "".join(
+        f"{name:>12}" if name != "P95" else f"{name:>10}" for name, _, _ in present)
+    lines.append(header)
+    lines.append("-" * len(header))
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # all-nan output locations
+        for out in output_names:
+            # an output whose std array was missing is absent from these, but keeps
+            # every other criterion, so it is skipped here rather than in the caller
+            if not any(out in val_metrics[name] for name, _, _ in present):
+                continue
+            cells = []
+            for name, fmt, _ in present:
+                if out not in val_metrics[name]:
+                    cells.append(f"{'-':>12}" if name != "P95" else f"{'-':>10}")
+                    continue
+                cells.append(fmt.format(np.nanmean(val_metrics[name][out])))
+            lines.append(f"{out:<20}" + "".join(cells))
 
     return lines
 
