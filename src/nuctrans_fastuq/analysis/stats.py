@@ -2,6 +2,15 @@ import numpy as np
 
 from .io import depth_index
 
+
+def sample_peaks(propagation, t_max=None):
+    """Signed value at each sample's largest magnitude over time (up to t_max), shape (n_samples, n_depths)."""
+    y = propagation["output/mean"]
+    if t_max is not None:
+        y = y[:, propagation["axes/time"] <= t_max]
+    return np.take_along_axis(y, np.abs(y).argmax(axis=1)[:, None, :], axis=1)[:, 0, :]
+
+
 HEADER = ("scenario", "engine_name", "surrogate_type", "output_qoi", "qoi_unit", "n_samples", "seed", "created")
 
 
@@ -13,7 +22,7 @@ def key_numbers(propagation, sensitivity, rows, labels=None, threshold=None, lev
         raise ValueError("levels are needed with a threshold")
     time, output, X = propagation["axes/time"], propagation["output/mean"], propagation["input/X"]
     names = {j: label for label, j in rows}
-    peaks = np.take_along_axis(output, np.abs(output).argmax(axis=1)[:, None, :], axis=1)[:, 0, :]  # signed value at each sample's largest magnitude
+    peaks = sample_peaks(propagation)
     if labels:
         picks = [(name, depth_index(propagation, key)[0]) for key, name in labels.items()]
     else:
