@@ -14,11 +14,21 @@ Two groups of criteria, answering different questions:
                 the point-wise criteria alone do not validate them: a surrogate can
                 score R² = 0.93 while its 95th percentile is displaced by 20%.
 
+  predictive    norm_error, P95, DS. Computed only when the surrogate returns a
+                predictive standard deviation; see std_metrics_for.
+
 Neither group replaces the other. A surrogate whose predictions are all scrambled
 scores a perfect percentile error (the set of values is unchanged) and a negative R²;
 one that is 50% low everywhere below the 80th percentile scores a perfect q95_error
 and a 33% mean_error. Report them together.
+
+Every criterion here is a row-wise average or a row-wise order statistic, so any of
+them can be bootstrapped - name it in `bootstrap.criteria`. The default list is a small
+one rather than a recommended subset or the whole set, because resampling costs both
+time and storage per criterion; which criteria to report is the caller's decision, not
+this module's.
 """
+import re
 import warnings
 
 import numpy as np
@@ -30,13 +40,59 @@ REL_EPS = 1e-12
 # the median and the 5%-95% bounds reported by the forward UQ.
 QUANTILES = (5, 50, 95)
 
-# Criteria the bootstrap resamples when the config does not name a list.
-# pearson_r is left out on purpose: it is computed in a python loop over the output
-# locations, so resampling it costs n_boot * n_obs corrcoef calls and would dominate
-# the runtime. mse is left out as redundant with rmse.
+# Criteria that need the surrogate's own predictive sigma. They live in their own
+# function because they take a third array, but like every other criterion here they
+# are means over the validation rows, so the bootstrap resamples them the same way.
+STD_METRIC_NAMES = ("norm_error", "P95", "DS")
+
+# Criteria the bootstrap resamples when the config does not name a list. A deliberately
+# small set, not everything available: resampling costs time per criterion and two more
+# arrays per criterion in validation_metrics.json, so the default covers the accuracy
+# criteria a run is usually read for and leaves the rest to be asked for by name.
+# Everything point_metric_names() lists can be bootstrapped; see `criteria`.
+#
+# Left out of the default, each still available by name:
+#   pearson_r   a python loop over output locations; roughly 5x the cost of all the
+#               rest together.
+#   mse         rmse squared, so it carries no information rmse does not.
+#   hf_qXX      the simulator's and surrogate's bounds themselves rather than the
+#   sg_qXX      error between them; useful, but a value, not an accuracy criterion.
+#   norm_error  need the surrogate's predictive sigma, which depends on reg_method and
+#   P95         is absent for many runs. A default that is silently unavailable half
+#   DS          the time is worse than one that has to be requested, and std_metrics
+#               is itself opt-in for the same reason.
 _BASE_BOOTSTRAP_CRITERIA = ("r2", "nse", "rmse", "nrmse", "mean_error", "std_error")
 
 _BOOTSTRAP_KEYS = ("n_boot", "seed", "level", "criteria")
+
+
+# A quantile key, and the pattern that reads one back. Whole numbers keep the two-digit
+# form the criteria have always used ('q05', 'q50', 'q95'), so every key in an existing
+# validation_metrics.json is unchanged; a fraction keeps its decimals ('q02.5', 'q97.5',
+# 'q00.5'). Fractions are supported rather than rejected because 2.5 and 97.5 are the
+# bounds of a 95% interval - the interval most callers mean - and because this module
+# already works in those percentiles for its own bootstrap level.
+Q_KEY_PATTERN = r"q\d+(?:\.\d+)?"
+
+
+def q_key(q):
+    """The key fragment naming a quantile: q_key(5) -> 'q05', q_key(2.5) -> 'q02.5'."""
+    qf = float(q)
+    if qf.is_integer():
+        return f"q{int(qf):02d}"
+    whole, _, frac = f"{qf:.6f}".rstrip("0").rstrip(".").partition(".")
+    return f"q{int(whole):02d}.{frac}"
+
+
+def q_from_key(key):
+    """The number a quantile key names: 'hf_q02.5' -> 2.5, 'q95_error' -> 95.0."""
+    match = re.search(rf"_?({Q_KEY_PATTERN})(?:_error)?$", key)
+    return float(match.group(1)[1:]) if match else None
+
+
+def _wants(wanted, *names):
+    """True when any of names is asked for; wanted=None means every criterion."""
+    return wanted is None or any(n in wanted for n in names)
 
 
 def _safe_div(num, den, tol):
@@ -53,26 +109,44 @@ def _safe_div(num, den, tol):
 
 
 def point_metric_names(quantiles=QUANTILES):
-    """Every name point_metrics produces, for validating a bootstrap criteria list."""
+    """Every criterion name, for validating a bootstrap criteria list.
+
+    The sigma-based names are included unconditionally. The config is parsed before it
+    is known whether the surrogate returns a sigma, so asking to bootstrap P95 has to
+    be accepted here; if no sigma turns up at run time the criterion is skipped for
+    that output with a warning, exactly as the criterion itself is.
+    """
     names = ["rmse", "nrmse", "mse", "r2", "nse", "mean_error", "std_error", "pearson_r"]
+    names += list(STD_METRIC_NAMES)
     for q in quantiles:
-        names += [f"hf_q{q:02d}", f"sg_q{q:02d}", f"q{q:02d}_error"]
+        names += [f"hf_{q_key(q)}", f"sg_{q_key(q)}", f"{q_key(q)}_error"]
     return names
 
 
 def default_bootstrap_criteria(quantiles=QUANTILES):
-    return list(_BASE_BOOTSTRAP_CRITERIA) + [f"q{q:02d}_error" for q in quantiles]
+    """The criteria resampled when the caller names none; see _BASE_BOOTSTRAP_CRITERIA.
+
+    Not a recommended subset and not everything available - just a small default. Pass
+    `criteria` to bootstrap any of the names point_metric_names() returns, which costs
+    less the fewer are asked for.
+    """
+    return list(_BASE_BOOTSTRAP_CRITERIA) + [f"{q_key(q)}_error" for q in quantiles]
 
 
-def point_metrics(t_mat, p_mat, quantiles=QUANTILES, with_pearson=True):
+def point_metrics(t_mat, p_mat, quantiles=QUANTILES, with_pearson=True, wanted=None):
     """Criteria that need only the simulator and surrogate values, per output location.
 
     Args:
         t_mat: array [mc_valid, n_obs], simulator outputs.
         p_mat: array [mc_valid, n_obs], surrogate outputs for the same inputs.
         quantiles: percentiles to compare between the two output distributions.
-        with_pearson: False skips pearson_r (a python loop over n_obs), which the
-            bootstrap does unless pearson_r is one of its criteria.
+        with_pearson: False skips pearson_r (a python loop over n_obs). Ignored when
+            `wanted` is given, which says so by naming pearson_r or not.
+        wanted: None (default) computes every criterion; a collection of names skips
+            the two costly ones - pearson_r and the percentile pairs - that nobody
+            asked for, so a bootstrap over a short criteria list pays for a short list.
+            The remaining criteria share vectorised intermediates and are computed
+            whatever is asked for, since gating them would cost more than it saves.
 
     Returns: dict {name: array(n_obs)}. Entries are nan where the reference data is
         constant or zero and the criterion is therefore undefined.
@@ -116,14 +190,17 @@ def point_metrics(t_mat, p_mat, quantiles=QUANTILES, with_pearson=True):
     # Percentile errors: the bounds the forward UQ plots, compared over the SAME
     # validation inputs, so the randomness of which inputs were drawn cancels.
     for q in quantiles:
+        hf_key, sg_key, err_key = f'hf_{q_key(q)}', f'sg_{q_key(q)}', f'{q_key(q)}_error'
+        if not _wants(wanted, hf_key, sg_key, err_key):
+            continue
         q_t = np.percentile(t_mat, q, axis=0)
         q_p = np.percentile(p_mat, q, axis=0)
-        out[f'hf_q{q:02d}'] = q_t
-        out[f'sg_q{q:02d}'] = q_p
-        out[f'q{q:02d}_error'] = _safe_div(np.abs(q_t - q_p), q_t, mean_tol)
+        out[hf_key] = q_t
+        out[sg_key] = q_p
+        out[err_key] = _safe_div(np.abs(q_t - q_p), q_t, mean_tol)
 
     # Pearson correlation coefficient R
-    if with_pearson:
+    if ('pearson_r' in wanted) if wanted is not None else with_pearson:
         pearson_arr = np.full(n_obs, np.nan)
         var_p = np.var(p_mat, axis=0)
         p_tol = REL_EPS * np.nanmax(var_p) if var_p.size else 0.0
@@ -131,6 +208,47 @@ def point_metrics(t_mat, p_mat, quantiles=QUANTILES, with_pearson=True):
             if valid_var[j] and var_p[j] > p_tol:
                 pearson_arr[j] = np.corrcoef(t_mat[:, j], p_mat[:, j])[0, 1]
         out['pearson_r'] = pearson_arr
+
+    return out
+
+
+def std_metrics_for(t_mat, p_mat, sm_std, wanted=None):
+    """The criteria that need the surrogate's own predictive sigma, per output location.
+
+    norm_error  mean squared error in units of sigma, ideal around 1.
+    P95         fraction of simulator values inside the +/-1.96 sigma band, ideal 0.95.
+    DS          the Dawid-Sebastiani score; unbounded, lower is better.
+
+    Each of the three is a mean over the validation rows, so resampling rows is as
+    valid for them as for the point-wise criteria and they can be bootstrapped the
+    same way. They are kept in their own function only because they need a third
+    array, which point_metrics does not take.
+
+    Args:
+        t_mat, p_mat: arrays [mc_valid, n_obs], simulator and surrogate outputs.
+        sm_std: array [mc_valid, n_obs], the surrogate's predictive standard deviation.
+        wanted: None for all three, or a collection of names to compute only those.
+
+    Returns: dict {name: array(n_obs)}.
+    """
+    sm_std = np.asarray(sm_std)
+    out = {}
+
+    if _wants(wanted, 'norm_error'):
+        # only where sigma is not negligible, else the ratio is meaningless
+        valid_std = sm_std > REL_EPS * np.nanmax(sm_std)
+        ind_val = np.full_like(p_mat, np.nan, dtype=float)
+        np.divide(p_mat - t_mat, sm_std, out=ind_val, where=valid_std)
+        out['norm_error'] = np.nanmean(ind_val ** 2, axis=0)
+
+    if _wants(wanted, 'P95'):
+        inside = (t_mat <= p_mat + 1.96 * sm_std) & (t_mat >= p_mat - 1.96 * sm_std)
+        out['P95'] = np.mean(np.where(inside, 1.0, 0.0), axis=0)
+
+    if _wants(wanted, 'DS'):
+        with np.errstate(divide='ignore', invalid='ignore'):
+            ds_val = ((p_mat - t_mat) ** 2) / (sm_std ** 2) + np.log(sm_std ** 2)
+        out['DS'] = np.nanmean(ds_val, axis=0)
 
     return out
 
@@ -185,34 +303,34 @@ def check_bootstrap(bootstrap, quantiles=QUANTILES):
             "level": level, "criteria": criteria}
 
 
-def bootstrap_ci(t_mat, p_mat, criteria, quantiles, n_boot, seed, level):
+def bootstrap_ci(t_mat, p_mat, criteria, quantiles, n_boot, seed, level, sm_std=None):
     """Percentile bootstrap confidence interval of each named criterion.
-
-    A criterion computed from n validation samples carries sampling error: a different
-    n draws would give a different value. Re-drawing needs new simulator runs, so the
-    sample in hand is resampled instead - n rows drawn at random WITH replacement,
-    the criterion recomputed, n_boot times - and the spread across those replicates
-    estimates the spread across real re-draws.
 
     The rows are resampled in PAIRS: the same indices index both t_mat and p_mat, so
     the randomness of which inputs were drawn is shared and cancels, and the interval
     reflects the surrogate's own error rather than the input sample.
 
-    This quantifies sampling error only. It does not correct a bias (a surrogate
-    systematically 20% low in the tail gives an interval centred near 20%, correctly),
-    and it says nothing about regions of the input space the validation samples never
-    visited - resampling cannot manufacture information that is not in the sample.
+    This quantifies sampling error only. It does not correct a bias 
+    Args:
+        sm_std: array [mc_valid, n_obs] or None. Needed only when `criteria` names one
+            of STD_METRIC_NAMES; resampled in the same pairing as the other two.
 
     Returns: dict {name: (low, high)}, each array(n_obs).
     """
     rng = np.random.default_rng(seed)
     n = t_mat.shape[0]
-    want_pearson = 'pearson_r' in criteria
+    want_std = [c for c in criteria if c in STD_METRIC_NAMES]
+    if want_std and sm_std is None:
+        raise ValueError(f"bootstrapping {want_std} needs sim_std for this output")
+    sm_std = None if sm_std is None else np.asarray(sm_std)
 
     draws = {name: [] for name in criteria}
     for _ in range(n_boot):
         idx = rng.integers(0, n, n)
-        rep = point_metrics(t_mat[idx], p_mat[idx], quantiles, with_pearson=want_pearson)
+        rep = point_metrics(t_mat[idx], p_mat[idx], quantiles, wanted=criteria)
+        if want_std:
+            rep.update(std_metrics_for(t_mat[idx], p_mat[idx], sm_std[idx],
+                                       wanted=criteria))
         for name in criteria:
             draws[name].append(rep[name])
 
@@ -272,9 +390,9 @@ def validation_error(true_y, sim_y, sim_std=None, std_metrics=False,
                         'mean_error': dict(),
                         'std_error': dict()}
     for q in quantiles:
-        criteria_dict[f'hf_q{q:02d}'] = dict()
-        criteria_dict[f'sg_q{q:02d}'] = dict()
-        criteria_dict[f'q{q:02d}_error'] = dict()
+        criteria_dict[f'hf_{q_key(q)}'] = dict()
+        criteria_dict[f'sg_{q_key(q)}'] = dict()
+        criteria_dict[f'{q_key(q)}_error'] = dict()
 
     # keyed off the `bootstrap` parameter, which the loop below never rebinds
     if boot is not None:
@@ -286,6 +404,8 @@ def validation_error(true_y, sim_y, sim_std=None, std_metrics=False,
         criteria_dict['norm_error'] = dict()
         criteria_dict['P95'] = dict()
         criteria_dict['DS'] = dict()
+
+    skipped = set()
 
     for i, key in enumerate(sim_y):
         sm_out = sim_y[key]
@@ -299,33 +419,32 @@ def validation_error(true_y, sim_y, sim_std=None, std_metrics=False,
         for name, arr in point_metrics(t_mat, p_mat, quantiles).items():
             criteria_dict[name][key] = arr
 
+        # Norm error, P95, Dawid Score
+        if do_std:
+            for name, arr in std_metrics_for(t_mat, p_mat, sm_std).items():
+                criteria_dict[name][key] = arr
+
         if boot is not None:
-            ci = bootstrap_ci(t_mat, p_mat, boot['criteria'], quantiles,
-                               boot['n_boot'], boot['seed'], boot['level'])
+            # a sigma-based criterion is dropped for an output with no sigma, the same
+            # way the criterion itself is, rather than failing the whole run. None is
+            # in the default list, so reaching here means the caller asked by name.
+            usable = [c for c in boot['criteria']
+                      if do_std or c not in STD_METRIC_NAMES]
+            skipped.update(set(boot['criteria']) - set(usable))
+            ci = bootstrap_ci(t_mat, p_mat, usable, quantiles,
+                               boot['n_boot'], boot['seed'], boot['level'],
+                               sm_std=sm_std if do_std else None)
             for name, (low, high) in ci.items():
                 criteria_dict[f'{name}_ci_low'][key] = low
                 criteria_dict[f'{name}_ci_high'][key] = high
 
-        # Norm error, P95, Dawid Score
-        if do_std:
-            sm_std = np.asarray(sm_std)
-            upper_ci = p_mat + (1.96 * sm_std)
-            lower_ci = p_mat - (1.96 * sm_std)
-
-            # Normalized error (only where sim_std is not negligible)
-            valid_std = sm_std > REL_EPS * np.nanmax(sm_std)
-            ind_val = np.full_like(p_mat, np.nan)
-            np.divide(p_mat - t_mat, sm_std, out=ind_val, where=valid_std)
-            criteria_dict['norm_error'][key] = np.nanmean(ind_val ** 2, axis=0)
-
-            # P95
-            p95 = np.where((t_mat <= upper_ci) & (t_mat >= lower_ci), 1.0, 0.0)
-            criteria_dict['P95'][key] = np.mean(p95, axis=0)
-
-            # Dawid Score
-            ds_val = np.full_like(p_mat, np.nan)
-            with np.errstate(divide='ignore', invalid='ignore'):
-                ds_val = ((p_mat - t_mat) ** 2) / (sm_std ** 2) + np.log(sm_std ** 2)
-            criteria_dict['DS'][key] = np.nanmean(ds_val, axis=0)
+    if skipped:
+        warnings.warn(
+            f"no bootstrap interval for {sorted(skipped)} on some outputs: these need "
+            "the surrogate's predictive standard deviation, which was not available "
+            "there. Pass sim_std with std_metrics=True, or drop them from "
+            "bootstrap.criteria to silence this.",
+            stacklevel=2,
+        )
 
     return criteria_dict

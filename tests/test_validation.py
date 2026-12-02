@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 
 from nuctrans_fastuq.surrogate.validation import (check_bootstrap, point_metric_names,
-                                                  validation_error)
+                                                  q_from_key, q_key, validation_error)
 
 
 def test_metrics_for_small_qoi():
@@ -183,6 +183,158 @@ def test_bootstrap_true_uses_defaults():
     out = validation_error({"A": t}, {"A": t * 1.05}, bootstrap=True)
     assert "q95_error_ci_low" in out and "r2_ci_low" in out
     assert "pearson_r_ci_low" not in out  # excluded by default: python loop per node
+
+
+def test_every_criterion_the_bootstrap_accepts_can_actually_be_bootstrapped():
+    """The default list is not a recommended subset: a caller reporting any criterion
+    must be able to report its interval. So every accepted name has to come back."""
+    rng = np.random.default_rng(12)
+    t = np.exp(rng.normal(0, 1, (60, 3)))
+    p = t + 0.1 * rng.standard_normal(t.shape)
+    std = np.full_like(t, 0.1)
+
+    names = point_metric_names()
+    out = validation_error({"A": t}, {"A": p}, sim_std={"A": std}, std_metrics=True,
+                           bootstrap={"n_boot": 40, "criteria": names})
+    for name in names:
+        assert f"{name}_ci_low" in out, f"{name} is accepted but produced no interval"
+        assert "A" in out[f"{name}_ci_low"], f"{name} interval missing for output A"
+        low = out[f"{name}_ci_low"]["A"]
+        high = out[f"{name}_ci_high"]["A"]
+        assert np.all(low <= high), name
+
+
+def test_sigma_based_criteria_are_bootstrappable():
+    """P95, norm_error and DS are means over the validation rows, so the paired
+    resampling applies to them too. They used to be rejected outright. They are
+    requestable but not in the default list, since a sigma is often absent."""
+    for name in ("P95", "norm_error", "DS"):
+        assert name in point_metric_names()
+        assert name not in check_bootstrap(True)["criteria"]
+
+    rng = np.random.default_rng(13)
+    t = np.exp(rng.normal(0, 1, (80, 2)))
+    p = t + 0.15 * rng.standard_normal(t.shape)
+    std = np.full_like(t, 0.15)
+    out = validation_error({"A": t}, {"A": p}, sim_std={"A": std}, std_metrics=True,
+                           bootstrap={"n_boot": 300, "seed": 1,
+                                      "criteria": ["P95", "norm_error", "DS"]})
+    for name in ("P95", "norm_error", "DS"):
+        low, high = out[f"{name}_ci_low"]["A"], out[f"{name}_ci_high"]["A"]
+        assert np.all(low <= out[name]["A"]) and np.all(out[name]["A"] <= high), name
+    # P95 is a coverage fraction, so its interval must stay inside [0, 1]
+    assert np.all(out["P95_ci_low"]["A"] >= 0) and np.all(out["P95_ci_high"]["A"] <= 1)
+
+
+def test_sigma_criteria_asked_for_by_name_without_a_sigma_warn_not_raise():
+    t = _skewed()
+    with pytest.warns(UserWarning, match="predictive standard deviation"):
+        out = validation_error({"A": t}, {"A": t * 1.05},
+                               bootstrap={"n_boot": 20, "criteria": ["r2", "P95"]})
+    assert "r2_ci_low" in out and "A" in out["r2_ci_low"]
+    assert out["P95_ci_low"] == {}          # the key exists, the output has no entry
+
+
+def test_the_default_list_needs_no_sigma_and_so_never_warns():
+    """Pins the composition of the default list: nothing in it depends on a sigma, so
+    the common case - no validation sigma - resamples the whole default silently."""
+    import warnings as _w
+    t = _skewed()
+    with _w.catch_warnings():
+        _w.simplefilter("error")
+        out = validation_error({"A": t}, {"A": t * 1.05}, bootstrap={"n_boot": 20})
+    for name in check_bootstrap(True)["criteria"]:
+        assert "A" in out[f"{name}_ci_low"], f"{name} is in the default but was skipped"
+
+
+def test_default_criteria_are_a_small_set_not_everything_available():
+    """The default is deliberately narrow: resampling costs time and two arrays per
+    criterion, so the rest are opt-in rather than shipped on."""
+    default = check_bootstrap(True)["criteria"]
+    assert set(default) < set(point_metric_names())
+    assert len(default) == 9
+    for name in ("pearson_r", "mse", "hf_q95", "sg_q95", "P95", "norm_error", "DS"):
+        assert name not in default
+    for name in ("r2", "nse", "rmse", "nrmse", "mean_error", "std_error",
+                 "q05_error", "q50_error", "q95_error"):
+        assert name in default
+
+
+def test_narrowing_the_criteria_skips_the_costly_computations():
+    """Trimming the list has to actually save work, or `criteria` is cosmetic.
+    pearson_r and the percentile pairs are the two costly parts."""
+    from nuctrans_fastuq.surrogate.validation import point_metrics
+
+    rng = np.random.default_rng(14)
+    t = np.exp(rng.normal(0, 1, (50, 2)))
+    p = t + 0.1 * rng.standard_normal(t.shape)
+
+    lean = point_metrics(t, p, wanted=["r2"])
+    assert "pearson_r" not in lean
+    assert not [k for k in lean if k.startswith(("hf_q", "sg_q"))]
+    assert "r2" in lean
+
+    full = point_metrics(t, p)
+    assert "pearson_r" in full and "hf_q95" in full
+    # the cheap vectorised criteria are computed either way, and must agree
+    assert np.allclose(lean["r2"], full["r2"], equal_nan=True)
+
+
+def test_whole_number_quantile_keys_are_unchanged():
+    """Pinned: these exact strings are in every validation_metrics.json written so far,
+    and in the figures and text of work already done. The fractional support must not
+    rename them."""
+    assert q_key(5) == "q05"
+    assert q_key(5.0) == "q05"
+    assert q_key(50) == "q50"
+    assert q_key(95) == "q95"
+    assert q_key(0) == "q00"
+    assert q_key(100) == "q100"
+
+
+def test_fractional_quantile_keys():
+    assert q_key(2.5) == "q02.5"
+    assert q_key(97.5) == "q97.5"
+    assert q_key(0.5) == "q00.5"
+    assert q_key(12.25) == "q12.25"
+
+
+def test_q_from_key_reads_back_every_form():
+    for q in (0, 0.5, 2.5, 5, 50, 95, 97.5, 100):
+        for name in (f"hf_{q_key(q)}", f"sg_{q_key(q)}", f"{q_key(q)}_error"):
+            assert q_from_key(name) == float(q), name
+    assert q_from_key("r2") is None
+    assert q_from_key("nrmse") is None
+
+
+def test_fractional_quantiles_do_not_crash_and_give_the_right_values():
+    """A 95% interval needs 2.5 and 97.5. The config reader has always accepted them
+    while the key format rejected them, so this combination used to raise
+    'Unknown format code d for object of type float' after a full training run."""
+    t = _skewed()
+    out = validation_error({"A": t}, {"A": t * 1.05}, quantiles=(2.5, 50, 97.5))
+
+    for key in ("q02.5_error", "q50_error", "q97.5_error",
+                "hf_q02.5", "sg_q97.5"):
+        assert key in out, key
+    assert np.allclose(out["hf_q02.5"]["A"], np.percentile(t, 2.5, axis=0))
+    assert np.allclose(out["sg_q97.5"]["A"], np.percentile(t * 1.05, 97.5, axis=0))
+    # a uniform +5% bias displaces a fractional bound by exactly 5% too
+    assert np.allclose(out["q02.5_error"]["A"], 0.05)
+    assert np.allclose(out["q97.5_error"]["A"], 0.05)
+
+
+def test_fractional_quantiles_bootstrap():
+    """The crash also fired at config-parse time, via default_bootstrap_criteria."""
+    assert "q02.5_error" in check_bootstrap(True, (2.5, 50, 97.5))["criteria"]
+
+    t = _skewed()
+    p = t + np.random.default_rng(15).normal(0, 0.2 * t.std(), t.shape)
+    out = validation_error({"A": t}, {"A": p}, quantiles=(2.5, 97.5),
+                           bootstrap={"n_boot": 200, "seed": 1})
+    for name in ("q02.5_error", "q97.5_error"):
+        low, high = out[f"{name}_ci_low"]["A"][0], out[f"{name}_ci_high"]["A"][0]
+        assert low <= out[name]["A"][0] <= high, name
 
 
 def test_custom_quantiles():

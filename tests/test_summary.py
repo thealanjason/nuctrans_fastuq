@@ -101,3 +101,27 @@ def test_percentile_error_table_still_present_with_its_bootstrap_interval():
     assert "Percentile errors" in text
     assert "bootstrap interval" in text
     assert "q95_error" in text
+
+
+def test_tables_handle_fractional_quantiles():
+    """The bounds table formatted its q column with 'd', so a fractional quantile
+    crashed the summary even once the metrics themselves were computed."""
+    t = _skewed()
+    text = _summary({"A": t}, {"A": t * 1.05}, quantiles=(2.5, 50, 97.5))
+
+    assert "q02.5_error" in text and "q97.5_error" in text
+    body = text.split("Distribution bounds in physical units")[1]
+    # the q column reads 2.5 / 50 / 97.5, not 2 or 5.0
+    cols = [ln.split()[1] for ln in body.splitlines() if ln.startswith("A ")]
+    assert cols == ["2.5", "50", "97.5"], cols
+
+
+def test_quantile_columns_are_ordered_by_number_not_by_string():
+    """Sorting the keys as strings puts q02.5_error before q50_error by luck, but a
+    one-digit quantile ahead of a two-digit one by mistake."""
+    t = _skewed()
+    text = _summary({"A": t}, {"A": t * 1.05}, quantiles=(97.5, 2.5, 50, 5))
+
+    header = [ln for ln in text.splitlines() if "q50_error" in ln][0]
+    order = [header.index(f"q{s}_error") for s in ("02.5", "05", "50", "97.5")]
+    assert order == sorted(order), header
