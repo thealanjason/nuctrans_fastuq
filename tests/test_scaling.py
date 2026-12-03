@@ -4,7 +4,8 @@ import numpy as np
 import pytest
 
 from nuctrans_fastuq.surrogate.engine_io import _attr, _write_scaling, build_scaling
-from nuctrans_fastuq.surrogate.scaling import descale_data, descale_prediction, descale_std, fit_scaling, scale_data
+from nuctrans_fastuq.surrogate.scaling import (descale_data, descale_prediction, descale_std, fit_scaling,
+                                               predictive_mean_and_interval, scale_data)
 
 LINEAR = ["div_by_max", "standardize", "minmax"]
 KINDS = LINEAR + ["log"]
@@ -81,6 +82,48 @@ def test_descale_prediction_linear_is_descale_data_and_descale_std(kind):
         np.testing.assert_array_equal(got_std[k], descale_std(std, cfg)[k])
     unscaled = descale_prediction(mean, std, None)  # an engine without scaling: returned as is
     assert unscaled[0] is mean and unscaled[1] is std
+
+
+@pytest.mark.parametrize("kind", [None] + KINDS)
+def test_predictive_mean_and_interval_match_sampling(kind):
+    """y ~ N(mu, s^2) in scaled units: the mean of descale(y) over many draws, and the 2.5/97.5 percentiles, are
+    what predictive_mean_and_interval gives. For log the mean is above the median and the interval asymmetric."""
+    cfg = fit_scaling(_outputs(), kind)
+    mu = scale_data(np.array([0.0, 1e-9, 1e-6, 1e-4]), cfg)
+    s = np.full_like(mu, 0.5 if kind == "log" else 0.1)
+    mean, (lower, upper) = predictive_mean_and_interval(mu, s, cfg)
+    _, std = descale_prediction(mu, s, cfg)
+
+    n = 400_000
+    draws = descale_data(mu + s * np.random.default_rng(2).standard_normal((n, mu.size)), cfg)
+    assert np.all(np.abs(draws.mean(axis=0) - mean) < 5 * std / np.sqrt(n))
+    inside = np.mean((draws >= lower) & (draws <= upper), axis=0)
+    np.testing.assert_allclose(inside, 0.95, atol=0.003)
+    assert np.all(np.abs(lower - np.percentile(draws, 2.5, axis=0)) < 0.02 * std)
+    assert np.all(np.abs(upper - np.percentile(draws, 97.5, axis=0)) < 0.02 * std)
+
+
+@pytest.mark.parametrize("kind", [None] + LINEAR)
+def test_predictive_interval_linear_is_prediction_plus_minus_196_std(kind):
+    """For the linear scalings nothing changes: the mean is the prediction, the band prediction -/+ 1.96 std."""
+    y = _outputs()
+    cfg = fit_scaling(y, kind)
+    mu = scale_data(y, cfg)
+    s = {k: np.full_like(v, 0.3) for k, v in mu.items()}
+    pred, std = descale_prediction(mu, s, cfg)
+    mean, band = predictive_mean_and_interval(mu, s, cfg)
+    for k in y:
+        tol = 1e-9 * np.abs(pred[k]).max() + 1e-300
+        np.testing.assert_allclose(mean[k], pred[k], rtol=1e-12, atol=tol)
+        np.testing.assert_allclose(band[k][0], pred[k] - 1.96 * std[k], rtol=1e-9, atol=tol)
+        np.testing.assert_allclose(band[k][1], pred[k] + 1.96 * std[k], rtol=1e-9, atol=tol)
+
+
+def test_predictive_mean_and_interval_skip_outputs_without_std():
+    cfg = fit_scaling(_outputs(), "log")
+    mu = {"a": np.zeros(3), "b": np.ones(3), "c": np.ones(3)}
+    mean, band = predictive_mean_and_interval(mu, {"a": np.full(3, 0.2), "b": None}, cfg)
+    assert set(mean) == set(band) == {"a"}
 
 
 @pytest.mark.parametrize("kind", KINDS)

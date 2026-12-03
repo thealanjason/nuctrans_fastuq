@@ -231,7 +231,7 @@ def bootstrap_ci(t_mat, p_mat, criteria, quantiles, n_boot, seed, level):
 
 
 def validation_error(true_y, sim_y, sim_std=None, std_metrics=False,
-                     quantiles=QUANTILES, bootstrap=None):
+                     quantiles=QUANTILES, bootstrap=None, pred_mean=None, pred_interval=None):
     """
     Estimates different evaluation (validation) criteria for a surrogate model, for each output location. Results for
     each output type are saved under different keys in a dictionary.
@@ -253,6 +253,14 @@ def validation_error(true_y, sim_y, sim_std=None, std_metrics=False,
             with any of n_boot, seed, level and criteria (see check_bootstrap). When
             set, each bootstrapped criterion gains two further criteria,
             "{name}_ci_low" and "{name}_ci_high".
+        pred_mean: dict, the mean of the surrogate's predictive distribution, for
+            norm_error and DS. Default sim_y, which is right when that distribution is
+            symmetric (normal); for a log-scaled surrogate sim_y is the median, below
+            the mean. See scaling.predictive_mean_and_interval.
+        pred_interval: dict {key: (lower, upper)}, the central 95% interval of the
+            predictive distribution, for P95. Default pred_mean -/+ 1.96 sim_std, exact
+            only for a normal distribution: for a log-scaled surrogate it reaches far
+            below zero and not far enough above.
 
     Returns: dict
         with validation criteria, a key for each criteria, and a subkey for each output type
@@ -309,13 +317,19 @@ def validation_error(true_y, sim_y, sim_std=None, std_metrics=False,
         # Norm error, P95, Dawid Score
         if do_std:
             sm_std = np.asarray(sm_std)
-            upper_ci = p_mat + (1.96 * sm_std)
-            lower_ci = p_mat - (1.96 * sm_std)
+            # centre and band of the predictive distribution: given, or those of a normal
+            center = pred_mean.get(key) if isinstance(pred_mean, dict) else None
+            center = p_mat if center is None else np.asarray(center, dtype=float)
+            band = pred_interval.get(key) if isinstance(pred_interval, dict) else None
+            if band is None:
+                lower_ci, upper_ci = center - 1.96 * sm_std, center + 1.96 * sm_std
+            else:
+                lower_ci, upper_ci = (np.asarray(b, dtype=float) for b in band)
 
             # Normalized error (only where sim_std is not negligible)
             valid_std = sm_std > REL_EPS * np.nanmax(sm_std)
-            ind_val = np.full_like(p_mat, np.nan)
-            np.divide(p_mat - t_mat, sm_std, out=ind_val, where=valid_std)
+            ind_val = np.full_like(p_mat, np.nan, dtype=float)
+            np.divide(center - t_mat, sm_std, out=ind_val, where=valid_std)
             criteria_dict['norm_error'][key] = np.nanmean(ind_val ** 2, axis=0)
 
             # P95
@@ -325,7 +339,7 @@ def validation_error(true_y, sim_y, sim_std=None, std_metrics=False,
             # Dawid Score
             ds_val = np.full_like(p_mat, np.nan)
             with np.errstate(divide='ignore', invalid='ignore'):
-                ds_val = ((p_mat - t_mat) ** 2) / (sm_std ** 2) + np.log(sm_std ** 2)
+                ds_val = ((center - t_mat) ** 2) / (sm_std ** 2) + np.log(sm_std ** 2)
             criteria_dict['DS'][key] = np.nanmean(ds_val, axis=0)
 
     return criteria_dict

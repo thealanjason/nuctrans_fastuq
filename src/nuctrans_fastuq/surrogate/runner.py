@@ -10,8 +10,8 @@ import numpy as np
 import time
 
 from . import prepare_data
-from .scaling import (fit_scaling, scale_data, descale_data, descale_prediction, clip_scaled, clipped_fraction,
-                      scaled_range, LOG_CLIP_MARGIN)
+from .scaling import (fit_scaling, scale_data, descale_data, descale_prediction, predictive_mean_and_interval,
+                      clip_scaled, clipped_fraction, scaled_range, LOG_CLIP_MARGIN)
 from .validation import QUANTILES, validation_error
 from .engine_io import save_engine
 
@@ -195,9 +195,9 @@ def _bounds_summary_lines(val_metrics, output_names):
 # reference value, so a column of it in a glance-level table invites misreading.
 _STD_CRITERIA = (
     ("P95", "{:>10.3f}",
-     "fraction of simulator values inside the surrogate's +/-1.96 sigma band, ideal 0.95"),
+     "fraction of simulator values inside the surrogate's central 95% predictive interval, ideal 0.95"),
     ("norm_error", "{:>12.4g}",
-     "mean squared error in units of the surrogate's own sigma, ideal around 1"),
+     "mean squared distance from the predictive mean in units of the surrogate's own sigma, ideal around 1"),
 )
 
 
@@ -473,11 +473,14 @@ def train_surrogate(
         y_pred, y_std = engine.eval_metamodel(X_val)
         # Back to physical units
         clipped = {}
+        pred_mean = pred_interval = None  # no scaling: the prediction is normal, the defaults are exact
         if scaling_config is not None:
             train_range = scaled_range(train_output_at_x)
             clipped = clipped_fraction(y_pred, scaling_config, train_range)  # log only, else empty
             y_pred = clip_scaled(y_pred, scaling_config, train_range)  # log: no overshoot
             y_pred_phys, y_std_phys = descale_prediction(y_pred, y_std, scaling_config)  # median, exact std
+            # exact mean and 95% band of the prediction (log: lognormal), for norm_error, DS and P95
+            pred_mean, pred_interval = predictive_mean_and_interval(y_pred, y_std, scaling_config)
             valid_y_phys = descale_data(valid_y, scaling_config)
         else:
             y_pred_phys = y_pred
@@ -486,7 +489,8 @@ def train_surrogate(
         val_settings = validation or {}
         val_metrics = validation_error(true_y=valid_y_phys, sim_y=y_pred_phys, sim_std=y_std_phys, std_metrics=True,
                                        quantiles=val_settings.get("quantiles") or QUANTILES,
-                                       bootstrap=val_settings.get("bootstrap"))
+                                       bootstrap=val_settings.get("bootstrap"),
+                                       pred_mean=pred_mean, pred_interval=pred_interval)
         for side, fractions in clipped.items():  # {output: [time]}, the fraction of the validation runs
             val_metrics[f'clipped_{side}'] = fractions
         with open(output_path / "validation_metrics.json", "w", encoding="utf-8") as f:

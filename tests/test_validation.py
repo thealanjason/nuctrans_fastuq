@@ -1,6 +1,8 @@
 import numpy as np
 import pytest
 
+from nuctrans_fastuq.surrogate.scaling import (descale_data, descale_prediction,
+                                               predictive_mean_and_interval)
 from nuctrans_fastuq.surrogate.validation import (check_bootstrap, point_metric_names,
                                                   validation_error)
 
@@ -306,3 +308,59 @@ def test_experiment_validation_property():
     exp.raw = {"surrogate": {"validation": {"bootstrap": {"nboot": 10}}}}
     with pytest.raises(ValueError, match="unknown bootstrap settings"):
         exp.validation
+
+
+_LOG = {"type": "log", "scale": 1e-9}
+
+
+def _calibrated_log_surrogate(s, n=20_000, n_obs=10, seed=12):
+    """A perfectly calibrated log-scaled surrogate: in log space it predicts N(mu, s^2) and the simulator value is
+    a draw from exactly that. Returns (true_y, median prediction, std, pred_mean, pred_interval) in physical units."""
+    rng = np.random.default_rng(seed)
+    mu = np.broadcast_to(rng.uniform(2.0, 8.0, n_obs), (n, n_obs))
+    s_mat = np.full((n, n_obs), s)
+    true = descale_data(mu + s_mat * rng.standard_normal((n, n_obs)), _LOG)
+    median, std = descale_prediction(mu, s_mat, _LOG)
+    mean, band = predictive_mean_and_interval(mu, s_mat, _LOG)
+    return {"A": true}, {"A": median}, {"A": std}, {"A": mean}, {"A": band}
+
+
+@pytest.mark.parametrize("s", [0.3, 1.0, 2.0])
+def test_p95_of_a_calibrated_log_surrogate_is_095(s):
+    true_y, sim_y, sim_std, pred_mean, pred_interval = _calibrated_log_surrogate(s)
+    out = validation_error(true_y, sim_y, sim_std=sim_std, std_metrics=True,
+                           pred_mean=pred_mean, pred_interval=pred_interval)
+    assert np.mean(out["P95"]["A"]) == pytest.approx(0.95, abs=0.005)
+
+
+def test_symmetric_band_misreads_a_calibrated_log_surrogate():
+    """Without the interval, P95 puts median -/+ 1.96 std around a lognormal: at s = 2 the band reaches far below
+    zero and far above the true upper end, so a calibrated surrogate scores 0.99 instead of 0.95."""
+    true_y, sim_y, sim_std, _, _ = _calibrated_log_surrogate(2.0)
+    out = validation_error(true_y, sim_y, sim_std=sim_std, std_metrics=True)
+    assert np.mean(out["P95"]["A"]) == pytest.approx(0.99, abs=0.005)
+
+
+def test_norm_error_of_a_calibrated_log_surrogate_is_1():
+    """Measured from the median, the squared error of a lognormal is var + (mean - median)^2: 5% too large at
+    s = 0.5. Measured from the predictive mean it is the variance, so norm_error is 1."""
+    true_y, sim_y, sim_std, pred_mean, pred_interval = _calibrated_log_surrogate(0.5)
+    exact = validation_error(true_y, sim_y, sim_std=sim_std, std_metrics=True,
+                             pred_mean=pred_mean, pred_interval=pred_interval)
+    from_median = validation_error(true_y, sim_y, sim_std=sim_std, std_metrics=True)
+    assert np.mean(exact["norm_error"]["A"]) == pytest.approx(1.0, abs=0.02)
+    assert np.mean(from_median["norm_error"]["A"]) == pytest.approx(1.049, abs=0.02)
+    assert np.all(np.isfinite(exact["DS"]["A"]))
+    # the point criteria still use the median prediction
+    np.testing.assert_array_equal(exact["r2"]["A"], from_median["r2"]["A"])
+
+
+def test_normal_defaults_given_explicitly_change_nothing():
+    true_y, sim_y, sim_std = _three_outputs()
+    default = validation_error(true_y, sim_y, sim_std=sim_std, std_metrics=True)
+    band = {k: (sim_y[k] - 1.96 * sim_std[k], sim_y[k] + 1.96 * sim_std[k]) for k in sim_y}
+    given = validation_error(true_y, sim_y, sim_std=sim_std, std_metrics=True,
+                             pred_mean=dict(sim_y), pred_interval=band)
+    for name in ("P95", "norm_error", "DS"):
+        for k in sim_y:
+            np.testing.assert_array_equal(given[name][k], default[name][k])

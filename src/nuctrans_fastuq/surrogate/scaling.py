@@ -168,6 +168,33 @@ def descale_prediction(mean_scaled, std_scaled, config):
     return descale_data(mean_scaled, config), std
 
 
+def predictive_mean_and_interval(mean_scaled, std_scaled, config, z=1.96):
+    """The predictive distribution y ~ N(mean_scaled, std_scaled^2) in physical units, for the std-based
+    validation criteria: (mean, (lower, upper)), each shaped like the input (dict of arrays or array).
+
+    mean: E[x], the centre for norm_error and the Dawid-Sebastiani score. For the linear scalings it is the
+        prediction descale_data(mu); for log (lognormal) it is scale * expm1(mu + s^2/2), above the median
+        prediction scale * expm1(mu) that descale_prediction returns.
+    (lower, upper): the central interval of x with the probability of -z < N(0, 1) < z (95% for z = 1.96), for
+        P95. Every scaling is increasing, so it is descale_data(mu -/+ z*s), exactly. For the linear scalings
+        that is the prediction -/+ z * std; for log it is asymmetric around the median, where the
+        prediction -/+ z * std would reach far below zero and not far enough above.
+    """
+    cfg = config or {"type": "none"}
+    log = cfg.get("type") == "log"
+
+    def one(mu, s):
+        mu, s = np.asarray(mu, dtype=float), np.asarray(s, dtype=float)
+        mean = descale_data(mu + 0.5 * s**2 if log else mu, cfg)
+        return mean, (descale_data(mu - z * s, cfg), descale_data(mu + z * s, cfg))
+
+    if isinstance(mean_scaled, dict):
+        pairs = {k: one(mean_scaled[k], std_scaled[k]) for k in mean_scaled
+                 if isinstance(std_scaled, dict) and std_scaled.get(k) is not None}
+        return {k: m for k, (m, _) in pairs.items()}, {k: band for k, (_, band) in pairs.items()}
+    return one(mean_scaled, std_scaled)
+
+
 # A log-space prediction above the training range becomes orders of magnitude too large after exp,
 # so it is clipped before it is turned back (in log units: a factor e above the training maximum).
 LOG_CLIP_MARGIN = 1.0
