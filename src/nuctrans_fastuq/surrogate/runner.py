@@ -12,7 +12,8 @@ import time
 from . import prepare_data
 from .scaling import (fit_scaling, scale_data, descale_data, descale_prediction, predictive_mean_and_interval,
                       clip_scaled, clipped_fraction, scaled_range, LOG_CLIP_MARGIN)
-from .validation import QUANTILES, validation_error
+from .validation import (QUANTILES, Q_KEY_PATTERN, q_from_key, q_key,
+                         validation_error)
 from .engine_io import save_engine
 
 from .data_io import load_and_extract_data
@@ -109,7 +110,10 @@ def _quantile_summary_lines(val_metrics, output_names):
     describe the output distribution (the bounds the forward UQ plots), not the
     accuracy of individual predictions, and they do not substitute for R².
     """
-    q_keys = sorted(k for k in val_metrics if re.fullmatch(r"q\d+_error", k))
+    # sorted by the number, not the string: 'q02.5' before 'q50' before 'q97.5'
+    q_keys = sorted((k for k in val_metrics
+                     if re.fullmatch(rf"{Q_KEY_PATTERN}_error", k)),
+                    key=q_from_key)
     if not q_keys:
         return []
     has_ci = any(f"{k}_ci_low" in val_metrics for k in q_keys)
@@ -145,12 +149,14 @@ def _quantile_summary_lines(val_metrics, output_names):
 
 
 def _quantiles_in(val_metrics, prefix):
-    """The quantiles present in val_metrics under keys like 'hf_q95', sorted."""
+    """The quantiles present in val_metrics under keys like 'hf_q95', sorted.
+
+    Floats, since a quantile may be fractional ('hf_q02.5' -> 2.5).
+    """
     found = []
     for key in val_metrics:
-        match = re.fullmatch(rf"{prefix}_q(\d+)", key)
-        if match:
-            found.append(int(match.group(1)))
+        if re.fullmatch(rf"{prefix}_{Q_KEY_PATTERN}", key):
+            found.append(q_from_key(key))
     return sorted(found)
 
 
@@ -168,23 +174,25 @@ def _bounds_summary_lines(val_metrics, output_names):
 
     lines = ["", "Distribution bounds in physical units (mean over observation locations):",
              "  signed = (surrogate - simulator) / |simulator|, negative = surrogate bound too low"]
-    header = f"{'Output':<20} {'q':>4} {'simulator':>13} {'surrogate':>13} {'signed':>9}"
+    header = f"{'Output':<20} {'q':>6} {'simulator':>13} {'surrogate':>13} {'signed':>9}"
     lines.append(header)
     lines.append("-" * len(header))
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)  # all-nan output locations
         for out in output_names:
-            if out not in val_metrics[f"hf_q{qs[0]:02d}"]:
+            if out not in val_metrics[f"hf_{q_key(qs[0])}"]:
                 continue
             for q in qs:
-                hf = np.asarray(val_metrics[f"hf_q{q:02d}"][out], dtype=float)
-                sg = np.asarray(val_metrics[f"sg_q{q:02d}"][out], dtype=float)
+                hf = np.asarray(val_metrics[f"hf_{q_key(q)}"][out], dtype=float)
+                sg = np.asarray(val_metrics[f"sg_{q_key(q)}"][out], dtype=float)
                 with np.errstate(divide='ignore', invalid='ignore'):
                     rel = np.where(np.abs(hf) > 0, (sg - hf) / np.abs(hf), np.nan)
                 signed = np.nanmean(rel)
                 signed_str = "-" if not np.isfinite(signed) else f"{signed * 100:+.1f}%"
-                lines.append(f"{out:<20} {q:>4d} {np.nanmean(hf):>13.4e} "
+                # 'g' so a whole quantile still prints as 5, not 5.0, and a
+                # fractional one as 2.5
+                lines.append(f"{out:<20} {q:>6g} {np.nanmean(hf):>13.4e} "
                              f"{np.nanmean(sg):>13.4e} {signed_str:>9}")
     return lines
 
