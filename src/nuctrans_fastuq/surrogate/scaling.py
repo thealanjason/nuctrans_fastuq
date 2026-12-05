@@ -116,11 +116,7 @@ def descale_data(data, config):
 
 
 def descale_std(std_scaled, config):
-    """Undo a linear scaling for a std: x = a*y + b gives std_x = a*std_y (the shift b drops out). Exact.
-
-    The factor a is the slope of descale_data. Called by descale_prediction for the linear scalings only:
-    the std of the log scaling also depends on the mean.
-    """
+    """Undo a linear scaling for a std: x = a*y + b gives std_x = a*std_y. Not for log (see descale_prediction)."""
     scale_type = config.get("type", "none")
     if scale_type == "none" or scale_type is None:
         return std_scaled
@@ -144,10 +140,10 @@ def descale_std(std_scaled, config):
 
 
 def descale_prediction(mean_scaled, std_scaled, config):
-    """Surrogate prediction y ~ N(mean_scaled, std_scaled^2) in scaled units (prediction, std) in physical units.
+    """(prediction, std) in physical units of y ~ N(mean_scaled, std_scaled^2) in scaled units.
 
-    prediction = descale_data(mean_scaled); for log it is scale * expm1(mu), below the mean E[x] = scale * expm1(mu + s^2/2).
-    std: the exact std of x. For log (x = scale * (exp(y) - 1), lognormal) with mu = mean_scaled, s = std_scaled
+    prediction = descale_data(mean_scaled); for log that is the median, below the mean. std is exact,
+    for log the std of the lognormal x = scale * (exp(y) - 1).
     """
     if config is None or config.get("type", "none") != "log":
         cfg = config or {"type": "none"}
@@ -169,16 +165,12 @@ def descale_prediction(mean_scaled, std_scaled, config):
 
 
 def predictive_mean_and_interval(mean_scaled, std_scaled, config, z=1.96):
-    """The predictive distribution y ~ N(mean_scaled, std_scaled^2) in physical units, for the std-based
-    validation criteria: (mean, (lower, upper)), each shaped like the input (dict of arrays or array).
+    """(mean, (lower, upper)) in physical units of y ~ N(mean_scaled, std_scaled^2), for norm_error, DS and P95.
 
-    mean: E[x], the centre for norm_error and the Dawid-Sebastiani score. For the linear scalings it is the
-        prediction descale_data(mu); for log (lognormal) it is scale * expm1(mu + s^2/2), above the median
-        prediction scale * expm1(mu) that descale_prediction returns.
-    (lower, upper): the central interval of x with the probability of -z < N(0, 1) < z (95% for z = 1.96), for
-        P95. Every scaling is increasing, so it is descale_data(mu -/+ z*s), exactly. For the linear scalings
-        that is the prediction -/+ z * std; for log it is asymmetric around the median, where the
-        prediction -/+ z * std would reach far below zero and not far enough above.
+    mean: E[x]; for log scale * expm1(mu + s^2/2), above the median prediction.
+    (lower, upper): descale_data(mu -/+ z*s), the central 95% interval for z = 1.96. Exact, since every scaling
+        is increasing; for the linear scalings it equals prediction -/+ z * std, for log it is asymmetric.
+    Dict input: outputs without a std are left out.
     """
     cfg = config or {"type": "none"}
     log = cfg.get("type") == "log"
@@ -207,11 +199,10 @@ def scaled_range(scaled_train):
 
 
 def clip_scaled(data, config, train_range, margin=LOG_CLIP_MARGIN):
-    """Clip scaled predictions (dict of arrays, array or float) to the training range, for the log scaling only.
+    """Clip scaled predictions to [training minimum, training maximum + margin], for log only.
 
-    The lower end is the training minimum (no negative concentrations), the upper end is the training
-    maximum + margin. The linear scalings are returned unchanged: their overshoot is not amplified.
-    Clip the scaled mean before descale_prediction; the std is not clipped.
+    Clip the scaled mean before descale_prediction; the std is not clipped. The linear scalings are returned
+    unchanged: they do not amplify an overshoot.
     """
     if config is None or config.get("type") != "log":
         return data
@@ -222,11 +213,9 @@ def clip_scaled(data, config, train_range, margin=LOG_CLIP_MARGIN):
 
 
 def clipped_fraction(data, config, train_range, margin=LOG_CLIP_MARGIN):
-    """What clip_scaled changes in the scaled predictions {key: array(n_samples, n_times)}.
+    """Fraction of the samples clip_scaled changes, per key and time step (call it before clip_scaled).
 
-    {"below": {key: array(n_times)}, "above": {key: array(n_times)}}: per key and time step, the
-    fraction of the samples under the training minimum (below) or over the training maximum + margin (above).
-    Call it before clip_scaled. Empty for the linear scalings, which are not clipped.
+    {"below": {key: array(n_times)}, "above": {key: array(n_times)}}; empty for the linear scalings.
     """
     if config is None or config.get("type") != "log":
         return {}

@@ -36,7 +36,7 @@ from .manifest import (  # noqa: F401  (re-exported)
 )
 from .validation import QUANTILES, check_bootstrap
 
-# Validation criteria settings. 
+# Defaults of surrogate.validation
 VALIDATION_DEFAULT = {"quantiles": list(QUANTILES), "bootstrap": None}
 
 
@@ -425,9 +425,8 @@ class Experiment:
               level: 95
               criteria: [r2, q05_error, q50_error, q95_error]   # optional
 
-        The settings are recorded in the manifest, not in surrogate_specs(): a copy of
-        surrogate_specs() elsewhere is hashed into the engine folder name, so adding a
-        key there would orphan the existing engine directories.
+        Recorded in the manifest, not in surrogate_specs(), which is hashed into the
+        engine folder name: adding a key there would orphan existing engine folders.
         """
         block = self.surrogate.get("validation")
         if not isinstance(block, dict):

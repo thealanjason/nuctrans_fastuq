@@ -1,32 +1,15 @@
-"""Compute surrogate validation metrics (R², RMSE, Pearson-R, NSE, quantile errors, etc.).
+"""Surrogate validation criteria, per output location.
 
-Two groups of criteria, answering different questions:
+  point-wise      rmse, nrmse, mse, r2, nse, pearson_r: how close each prediction is to
+                  its simulator value.
+  distributional  mean_error, std_error and the percentile errors: how close the
+                  surrogate's output distribution (the bounds the forward UQ reports) is
+                  to the simulator's over the same inputs. A good R² does not imply these,
+                  nor the reverse, so report both.
+  predictive      norm_error, P95, DS: whether the surrogate's own sigma is calibrated.
 
-  point-wise    rmse, nrmse, mse, r2, nse, pearson_r
-                how close each individual prediction is to its simulator value.
-
-  distributional
-                mean_error, std_error, and the percentile errors below.
-                how close the surrogate's output *distribution* is to the
-                simulator's, over the same validation inputs. The 5-95% bands the
-                forward UQ reports and any comparison against a threshold are
-                properties of this distribution, not of individual predictions, so
-                the point-wise criteria alone do not validate them: a surrogate can
-                score R² = 0.93 while its 95th percentile is displaced by 20%.
-
-  predictive    norm_error, P95, DS. Computed only when the surrogate returns a
-                predictive standard deviation; see std_metrics_for.
-
-Neither group replaces the other. A surrogate whose predictions are all scrambled
-scores a perfect percentile error (the set of values is unchanged) and a negative R²;
-one that is 50% low everywhere below the 80th percentile scores a perfect q95_error
-and a 33% mean_error. Report them together.
-
-Every criterion here is a row-wise average or a row-wise order statistic, so any of
-them can be bootstrapped - name it in `bootstrap.criteria`. The default list is a small
-one rather than a recommended subset or the whole set, because resampling costs both
-time and storage per criterion; which criteria to report is the caller's decision, not
-this module's.
+Every criterion is a mean or an order statistic over the validation rows, so any of them
+can be bootstrapped (`bootstrap.criteria`).
 """
 import re
 import warnings
@@ -40,38 +23,17 @@ REL_EPS = 1e-12
 # the median and the 5%-95% bounds reported by the forward UQ.
 QUANTILES = (5, 50, 95)
 
-# Criteria that need the surrogate's own predictive sigma. They live in their own
-# function because they take a third array, but like every other criterion here they
-# are means over the validation rows, so the bootstrap resamples them the same way.
+# Criteria that need the surrogate's predictive sigma (std_metrics_for).
 STD_METRIC_NAMES = ("norm_error", "P95", "DS")
 
-# Criteria the bootstrap resamples when the config does not name a list. A deliberately
-# small set, not everything available: resampling costs time per criterion and two more
-# arrays per criterion in validation_metrics.json, so the default covers the accuracy
-# criteria a run is usually read for and leaves the rest to be asked for by name.
-# Everything point_metric_names() lists can be bootstrapped; see `criteria`.
-#
-# Left out of the default, each still available by name:
-#   pearson_r   a python loop over output locations; roughly 5x the cost of all the
-#               rest together.
-#   mse         rmse squared, so it carries no information rmse does not.
-#   hf_qXX      the simulator's and surrogate's bounds themselves rather than the
-#   sg_qXX      error between them; useful, but a value, not an accuracy criterion.
-#   norm_error  need the surrogate's predictive sigma, which depends on reg_method and
-#   P95         is absent for many runs. A default that is silently unavailable half
-#   DS          the time is worse than one that has to be requested, and std_metrics
-#               is itself opt-in for the same reason.
+# Bootstrapped, with the percentile errors, when the config names no criteria. The others
+# can be asked for by name; they are left out because pearson_r is slow, mse duplicates
+# rmse, hf_/sg_ are values rather than errors, and the sigma-based ones need a sigma.
 _BASE_BOOTSTRAP_CRITERIA = ("r2", "nse", "rmse", "nrmse", "mean_error", "std_error")
 
 _BOOTSTRAP_KEYS = ("n_boot", "seed", "level", "criteria")
 
-
-# A quantile key, and the pattern that reads one back. Whole numbers keep the two-digit
-# form the criteria have always used ('q05', 'q50', 'q95'), so every key in an existing
-# validation_metrics.json is unchanged; a fraction keeps its decimals ('q02.5', 'q97.5',
-# 'q00.5'). Fractions are supported rather than rejected because 2.5 and 97.5 are the
-# bounds of a 95% interval - the interval most callers mean - and because this module
-# already works in those percentiles for its own bootstrap level.
+# A quantile key: 'q05', 'q50', 'q95' for whole numbers, 'q02.5', 'q97.5' for fractions.
 Q_KEY_PATTERN = r"q\d+(?:\.\d+)?"
 
 
@@ -96,12 +58,7 @@ def _wants(wanted, *names):
 
 
 def _safe_div(num, den, tol):
-    """num / |den| where |den| > tol, nan elsewhere.
-
-    A relative error is only defined where the reference value it is relative to is
-    meaningfully non-zero (for example the 5th percentile of a release rate before
-    the nuclide arrives is exactly zero).
-    """
+    """num / |den| where |den| > tol, nan elsewhere (a relative error needs a non-zero reference)."""
     out = np.full(np.shape(num), np.nan, dtype=float)
     ok = np.abs(den) > tol
     out[ok] = num[ok] / np.abs(den[ok])
@@ -109,12 +66,9 @@ def _safe_div(num, den, tol):
 
 
 def point_metric_names(quantiles=QUANTILES):
-    """Every criterion name, for validating a bootstrap criteria list.
+    """Every criterion name, to check a bootstrap criteria list.
 
-    The sigma-based names are included unconditionally. The config is parsed before it
-    is known whether the surrogate returns a sigma, so asking to bootstrap P95 has to
-    be accepted here; if no sigma turns up at run time the criterion is skipped for
-    that output with a warning, exactly as the criterion itself is.
+    Includes the sigma-based ones: whether there is a sigma is only known at run time.
     """
     names = ["rmse", "nrmse", "mse", "r2", "nse", "mean_error", "std_error", "pearson_r"]
     names += list(STD_METRIC_NAMES)
@@ -124,32 +78,20 @@ def point_metric_names(quantiles=QUANTILES):
 
 
 def default_bootstrap_criteria(quantiles=QUANTILES):
-    """The criteria resampled when the caller names none; see _BASE_BOOTSTRAP_CRITERIA.
-
-    Not a recommended subset and not everything available - just a small default. Pass
-    `criteria` to bootstrap any of the names point_metric_names() returns, which costs
-    less the fewer are asked for.
-    """
+    """The criteria bootstrapped when the config names none."""
     return list(_BASE_BOOTSTRAP_CRITERIA) + [f"{q_key(q)}_error" for q in quantiles]
 
 
-def point_metrics(t_mat, p_mat, quantiles=QUANTILES, with_pearson=True, wanted=None):
+def point_metrics(t_mat, p_mat, quantiles=QUANTILES, wanted=None):
     """Criteria that need only the simulator and surrogate values, per output location.
 
     Args:
-        t_mat: array [mc_valid, n_obs], simulator outputs.
-        p_mat: array [mc_valid, n_obs], surrogate outputs for the same inputs.
+        t_mat, p_mat: arrays [mc_valid, n_obs], simulator and surrogate outputs.
         quantiles: percentiles to compare between the two output distributions.
-        with_pearson: False skips pearson_r (a python loop over n_obs). Ignored when
-            `wanted` is given, which says so by naming pearson_r or not.
-        wanted: None (default) computes every criterion; a collection of names skips
-            the two costly ones - pearson_r and the percentile pairs - that nobody
-            asked for, so a bootstrap over a short criteria list pays for a short list.
-            The remaining criteria share vectorised intermediates and are computed
-            whatever is asked for, since gating them would cost more than it saves.
+        wanted: None for every criterion, or names: then pearson_r and the percentile
+            criteria are computed only if named (the rest are cheap and always computed).
 
-    Returns: dict {name: array(n_obs)}. Entries are nan where the reference data is
-        constant or zero and the criterion is therefore undefined.
+    Returns: dict {name: array(n_obs)}, nan where the simulator data is constant or zero.
     """
     n_obs = p_mat.shape[1]
 
@@ -200,7 +142,7 @@ def point_metrics(t_mat, p_mat, quantiles=QUANTILES, with_pearson=True, wanted=N
         out[err_key] = _safe_div(np.abs(q_t - q_p), q_t, mean_tol)
 
     # Pearson correlation coefficient R
-    if ('pearson_r' in wanted) if wanted is not None else with_pearson:
+    if _wants(wanted, 'pearson_r'):
         pearson_arr = np.full(n_obs, np.nan)
         var_p = np.var(p_mat, axis=0)
         p_tol = REL_EPS * np.nanmax(var_p) if var_p.size else 0.0
@@ -213,13 +155,7 @@ def point_metrics(t_mat, p_mat, quantiles=QUANTILES, with_pearson=True, wanted=N
 
 
 def _predictive_arrays(p_mat, sm_std, center=None, band=None):
-    """(center, lower, upper) of the predictive distribution, each shaped like p_mat.
-
-    center defaults to p_mat and the band to center -/+ 1.96 sigma, which is exact for
-    a normal predictive distribution. A log-scaled surrogate passes its own: there p_mat
-    is the median of a lognormal, below its mean, and the symmetric band reaches far
-    below zero and not far enough above (scaling.predictive_mean_and_interval).
-    """
+    """(center, lower, upper), each shaped like p_mat; by default p_mat and p_mat -/+ 1.96 sigma."""
     shape = np.shape(p_mat)
     center = p_mat if center is None else np.broadcast_to(np.asarray(center, dtype=float), shape)
     if band is None:
@@ -238,19 +174,14 @@ def std_metrics_for(t_mat, p_mat, sm_std, wanted=None, center=None, band=None):
                 interval, ideal 0.95.
     DS          the Dawid-Sebastiani score; unbounded, lower is better.
 
-    Each of the three is a mean over the validation rows, so resampling rows is as
-    valid for them as for the point-wise criteria and they can be bootstrapped the
-    same way. They are kept in their own function only because they need a third
-    array, which point_metrics does not take.
-
     Args:
         t_mat, p_mat: arrays [mc_valid, n_obs], simulator and surrogate outputs.
         sm_std: array [mc_valid, n_obs], the surrogate's predictive standard deviation.
         wanted: None for all three, or a collection of names to compute only those.
-        center: array [mc_valid, n_obs], the predictive mean for norm_error and DS.
-            Default p_mat, right for a normal predictive distribution.
-        band: (lower, upper), arrays [mc_valid, n_obs], the central 95% predictive
-            interval for P95. Default center -/+ 1.96 sm_std, exact only for a normal.
+        center: the predictive mean for norm_error and DS. Default p_mat (normal).
+        band: (lower, upper), the central 95% predictive interval for P95. Default
+            center -/+ 1.96 sm_std, exact only for a normal (see
+            scaling.predictive_mean_and_interval for log scaling).
 
     Returns: dict {name: array(n_obs)}.
     """
@@ -329,20 +260,12 @@ def check_bootstrap(bootstrap, quantiles=QUANTILES):
 
 def bootstrap_ci(t_mat, p_mat, criteria, quantiles, n_boot, seed, level, sm_std=None,
                  center=None, band=None):
-    """Percentile bootstrap confidence interval of each named criterion.
+    """Percentile bootstrap interval of each named criterion: {name: (low, high)}, each array(n_obs).
 
-    The rows are resampled in PAIRS: the same indices index both t_mat and p_mat, so
-    the randomness of which inputs were drawn is shared and cancels, and the interval
-    reflects the surrogate's own error rather than the input sample.
-
-    This quantifies sampling error only. It does not correct a bias 
-    Args:
-        sm_std: array [mc_valid, n_obs] or None. Needed only when `criteria` names one
-            of STD_METRIC_NAMES; resampled in the same pairing as the other two.
-        center, band: the predictive mean and (lower, upper) interval of
-            std_metrics_for, or None for its defaults; resampled in the same pairing.
-
-    Returns: dict {name: (low, high)}, each array(n_obs).
+    Rows are resampled in pairs (the same indices for t_mat, p_mat, sm_std, center and
+    band), so the interval reflects the surrogate's error, not which inputs were drawn.
+    It covers sampling error only, not bias. sm_std is needed only for STD_METRIC_NAMES;
+    center and band are those of std_metrics_for.
     """
     rng = np.random.default_rng(seed)
     n = t_mat.shape[0]
@@ -397,17 +320,12 @@ def validation_error(true_y, sim_y, sim_std=None, std_metrics=False,
             simulator and the surrogate. Default (5, 50, 95), the median and the
             bounds the forward UQ reports.
         bootstrap: None (default) for no resampling, True for the defaults, or a dict
-            with any of n_boot, seed, level and criteria (see check_bootstrap). When
-            set, each bootstrapped criterion gains two further criteria,
-            "{name}_ci_low" and "{name}_ci_high".
-        pred_mean: dict, the mean of the surrogate's predictive distribution, for
-            norm_error and DS. Default sim_y, which is right when that distribution is
-            symmetric (normal); for a log-scaled surrogate sim_y is the median, below
-            the mean. See scaling.predictive_mean_and_interval.
-        pred_interval: dict {key: (lower, upper)}, the central 95% interval of the
-            predictive distribution, for P95. Default pred_mean -/+ 1.96 sim_std, exact
-            only for a normal distribution: for a log-scaled surrogate it reaches far
-            below zero and not far enough above.
+            (see check_bootstrap). Adds "{name}_ci_low" and "{name}_ci_high" for each
+            bootstrapped criterion.
+        pred_mean, pred_interval: dicts, the predictive mean and {key: (lower, upper)}
+            central 95% interval for norm_error, DS and P95. Default sim_y and
+            sim_y -/+ 1.96 sim_std, exact only for a normal predictive distribution
+            (see scaling.predictive_mean_and_interval for log scaling).
 
     Returns: dict
         with validation criteria, a key for each criteria, and a subkey for each output type
@@ -431,7 +349,6 @@ def validation_error(true_y, sim_y, sim_std=None, std_metrics=False,
         criteria_dict[f'sg_{q_key(q)}'] = dict()
         criteria_dict[f'{q_key(q)}_error'] = dict()
 
-    # keyed off the `bootstrap` parameter, which the loop below never rebinds
     if boot is not None:
         for name in boot['criteria']:
             criteria_dict[f'{name}_ci_low'] = dict()
@@ -456,7 +373,7 @@ def validation_error(true_y, sim_y, sim_std=None, std_metrics=False,
         for name, arr in point_metrics(t_mat, p_mat, quantiles).items():
             criteria_dict[name][key] = arr
 
-        # centre and band of the predictive distribution, when given (log scaling)
+        # predictive mean and band, when given (log scaling)
         center = pred_mean.get(key) if isinstance(pred_mean, dict) else None
         band = pred_interval.get(key) if isinstance(pred_interval, dict) else None
 
@@ -467,9 +384,7 @@ def validation_error(true_y, sim_y, sim_std=None, std_metrics=False,
                 criteria_dict[name][key] = arr
 
         if boot is not None:
-            # a sigma-based criterion is dropped for an output with no sigma, the same
-            # way the criterion itself is, rather than failing the whole run. None is
-            # in the default list, so reaching here means the caller asked by name.
+            # sigma-based criteria are skipped (with a warning below) for outputs without sigma
             usable = [c for c in boot['criteria']
                       if do_std or c not in STD_METRIC_NAMES]
             skipped.update(set(boot['criteria']) - set(usable))

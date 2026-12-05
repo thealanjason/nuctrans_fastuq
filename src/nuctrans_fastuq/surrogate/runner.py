@@ -79,11 +79,8 @@ def _build_summary_lines(method, n_tp, t_elapsed, val_metrics, output_names, tim
 
 
 def _clip_summary_lines(val_metrics, output_names, times=None):
-    """Last tables (log scaling only): the fraction of validation predictions clipped to the training range.
-
-    Per output (rows) and time step (columns), not averaged. Empty for the linear scalings, which are not clipped.
-    """
-    if 'clipped_below' not in val_metrics:  # linear scalings: nothing is clipped
+    """The fraction of validation predictions clipped, per output and time step (log scaling only)."""
+    if 'clipped_below' not in val_metrics:
         return []
     lines = ["", "Validation predictions clipped to the training range: fraction of the validation runs, "
                  "per output (rows) and time step (columns), not averaged."]
@@ -104,12 +101,7 @@ def _clip_summary_lines(val_metrics, output_names, times=None):
 
 
 def _quantile_summary_lines(val_metrics, output_names):
-    """Second table: the percentile errors, with the bootstrap interval when present.
-
-    Kept apart from the table above rather than widening it: the percentile criteria
-    describe the output distribution (the bounds the forward UQ plots), not the
-    accuracy of individual predictions, and they do not substitute for R².
-    """
+    """The percentile errors, with the bootstrap interval when present."""
     # sorted by the number, not the string: 'q02.5' before 'q50' before 'q97.5'
     q_keys = sorted((k for k in val_metrics
                      if re.fullmatch(rf"{Q_KEY_PATTERN}_error", k)),
@@ -148,27 +140,9 @@ def _quantile_summary_lines(val_metrics, output_names):
     return lines
 
 
-def _quantiles_in(val_metrics, prefix):
-    """The quantiles present in val_metrics under keys like 'hf_q95', sorted.
-
-    Floats, since a quantile may be fractional ('hf_q02.5' -> 2.5).
-    """
-    found = []
-    for key in val_metrics:
-        if re.fullmatch(rf"{prefix}_{Q_KEY_PATTERN}", key):
-            found.append(q_from_key(key))
-    return sorted(found)
-
-
 def _bounds_summary_lines(val_metrics, output_names):
-    """Third table: each bound in physical units, and which way the surrogate moved it.
-
-    `signed` is averaged the same way as the corresponding qXX_error, so the two are
-    directly comparable: |signed| close to qXX_error means the displacement is
-    systematic across output locations, while |signed| much smaller means the bound is
-    displaced in different directions at different locations.
-    """
-    qs = _quantiles_in(val_metrics, "hf")
+    """Each percentile in physical units, and the signed displacement (averaged like qXX_error)."""
+    qs = sorted(q_from_key(k) for k in val_metrics if re.fullmatch(rf"hf_{Q_KEY_PATTERN}", k))
     if not qs:
         return []
 
@@ -190,17 +164,13 @@ def _bounds_summary_lines(val_metrics, output_names):
                     rel = np.where(np.abs(hf) > 0, (sg - hf) / np.abs(hf), np.nan)
                 signed = np.nanmean(rel)
                 signed_str = "-" if not np.isfinite(signed) else f"{signed * 100:+.1f}%"
-                # 'g' so a whole quantile still prints as 5, not 5.0, and a
-                # fractional one as 2.5
                 lines.append(f"{out:<20} {q:>6g} {np.nanmean(hf):>13.4e} "
                              f"{np.nanmean(sg):>13.4e} {signed_str:>9}")
     return lines
 
 
-# name, format, and what it means; only written when the criterion was computed.
-# DS (the Dawid-Sebastiani score) is deliberately left out: it is still computed and
-# still written to validation_metrics.json, but it is an unbounded score with no
-# reference value, so a column of it in a glance-level table invites misreading.
+# (name, format, description). DS is left out of the summary (unbounded, no reference
+# value); it is still in validation_metrics.json.
 _STD_CRITERIA = (
     ("P95", "{:>10.3f}",
      "fraction of simulator values inside the surrogate's central 95% predictive interval, ideal 0.95"),
@@ -210,14 +180,7 @@ _STD_CRITERIA = (
 
 
 def _std_summary_lines(val_metrics, output_names):
-    """Fourth table: the criteria that use the surrogate's own predicted sigma.
-
-    These are the only criteria here that test the surrogate's predictive uncertainty
-    rather than just its mean prediction, so they are what says whether that sigma is
-    calibrated. They exist only when the surrogate returns a predictive standard
-    deviation: a regression method that returns none (for example plain OLS) gives a
-    sigma of zero, which shows up as P95 near 0 and a non-finite norm_error.
-    """
+    """P95 and norm_error: whether the surrogate's own sigma is calibrated (when computed)."""
     present = [(name, fmt, doc) for name, fmt, doc in _STD_CRITERIA
                if val_metrics.get(name)]
     if not present:
@@ -233,8 +196,7 @@ def _std_summary_lines(val_metrics, output_names):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)  # all-nan output locations
         for out in output_names:
-            # an output whose std array was missing is absent from these, but keeps
-            # every other criterion, so it is skipped here rather than in the caller
+            # outputs without a sigma have no entry here
             if not any(out in val_metrics[name] for name, _, _ in present):
                 continue
             cells = []
