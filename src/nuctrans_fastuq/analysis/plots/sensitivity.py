@@ -5,20 +5,38 @@ from matplotlib.colors import LogNorm, Normalize
 from matplotlib.ticker import NullFormatter
 
 from . import setup
-from ..io import depth_index, time_label, time_value
+from ..io import depth_index, peak_over, time_label, time_value
 
 
-def sobol_heatmap(sensitivity, path, depth, rows=None, index="ST", log_time=False, log_color=False, grid=True, equal_columns=None, title=True, text=None,
+def _where(sensitivity, depth):
+    """Index and label of the depth (default: the only one of the file); None for the peak over depth."""
+    if peak_over(sensitivity) == "depth":
+        if depth is not None:
+            raise ValueError("the file has the Sobol indices of the peak over depth (quantity: peak with time): there is no depth to choose")
+        return None, "Peak over depth"
+    if depth is None:
+        names = list(sensitivity["axes/depth"])
+        if len(names) != 1:
+            raise ValueError(f"give the depth, in m or one of {names}")
+        depth = names[0]
+    return depth_index(sensitivity, depth)
+
+
+def sobol_heatmap(sensitivity, path, depth=None, rows=None, index="ST", log_time=False, log_color=False, grid=True, equal_columns=None, title=True, text=None,
                   style=None):
-    """Sobol index of every parameter over time at one depth; `rows` are (label, index) in display order."""
+    """Sobol index of every parameter over time at one depth, or of the peak over depth; `rows` are (label, index) in display order."""
+    if peak_over(sensitivity) == "time":
+        raise ValueError("the file has the Sobol indices of the peak over time (quantity: peak with depth), one per depth and "
+                         "parameter, with no time axis: plot them with sobol_ranking")
     s, t, k, rc = setup(sensitivity, style, text, 0.75)
-    i, where = depth_index(sensitivity, depth)
+    i, where = _where(sensitivity, depth)
     where = t["where"] or where
     rows = rows or list(zip(sensitivity["axes/parameter_names"], range(len(sensitivity["axes/parameter_names"]))))
     labels, order = [label for label, _ in rows], [j for _, j in rows]
     time = sensitivity["axes/time"]
     keep = time > 0 if log_time else slice(None)
-    time, values = time[keep], sensitivity[index][order][:, keep, i]
+    values = sensitivity[index][order][:, keep]  # [param, time] for the peak over depth
+    time, values = time[keep], values if i is None else values[:, :, i]
     few = len(time) <= 6 if equal_columns is None else equal_columns
     if few:
         edges = np.arange(len(time) + 1) - 0.5
@@ -61,15 +79,22 @@ def sobol_heatmap(sensitivity, path, depth, rows=None, index="ST", log_time=Fals
         plt.close(fig)
 
 
-def sobol_ranking(sensitivity, path, depth, rows=None, time=None, index="ST", min_sensitivity=0.01, title=True, text=None, style=None):
-    """Parameters ranked by Sobol index at one depth and time; `rows` are (label, index)."""
+def sobol_ranking(sensitivity, path, depth=None, rows=None, time=None, index="ST", min_sensitivity=0.01, title=True, text=None, style=None):
+    """Parameters ranked by Sobol index at one depth and time (default: the last; none for the peak over time); `rows` are (label, index)."""
     s, t, k, rc = setup(sensitivity, style, text, 0.75)
-    i, where = depth_index(sensitivity, depth)
+    i, where = _where(sensitivity, depth)
     where = t["where"] or where
     times = sensitivity["axes/time"]
-    n = len(times) - 1 if time is None else np.abs(times - time).argmin()
     rows = rows or list(zip(sensitivity["axes/parameter_names"], range(len(sensitivity["axes/parameter_names"]))))
-    values = np.array([sensitivity[index][j, n, i] for _, j in rows])
+    if peak_over(sensitivity) == "time":
+        if time is not None:
+            raise ValueError("the file has the Sobol indices of the peak over time (quantity: peak with depth): there is no time to choose")
+        values = np.array([sensitivity[index][j, i] for _, j in rows])
+        when = f" [{time_label(times[0])}]" if len(times) == 1 else f" [peak over {time_value(times[0])}–{time_value(times[-1])} yr]"
+    else:
+        n = len(times) - 1 if time is None else np.abs(times - time).argmin()
+        values = np.array([sensitivity[index][j, n] if i is None else sensitivity[index][j, n, i] for _, j in rows])
+        when = f" [{time_label(times[n])}]"
     labels = np.array([label for label, _ in rows])
     keep = np.flatnonzero(values >= min_sensitivity)
     keep = keep[np.argsort(values[keep])[::-1]]
@@ -78,7 +103,7 @@ def sobol_ranking(sensitivity, path, depth, rows=None, time=None, index="ST", mi
         fig, ax = plt.subplots(figsize=(s["size"][0], s["size"][0] * (3 + 0.8 * len(keep)) / 12) if not s["height"] else s["size"])
         ax.barh([textwrap.fill(label, 2.5 * s["wrap"], break_long_words=False) for label in labels[keep]], values[keep], color=plt.get_cmap(s["sobol_cmap"])(0.8))
         ax.invert_yaxis()
-        ax.set(xlabel=t["sobol"].format(index=index), title=t["title"].format(where=where, time=f" [{time_label(times[n])}]").strip() if title else "", xlim=(0, 1))
+        ax.set(xlabel=t["sobol"].format(index=index), title=t["title"].format(where=where, time=when).strip() if title else "", xlim=(0, 1))
         if t["qoi"]:
             fig.text(0.5, 0.99, t["qoi"], ha="center", va="top", fontsize=plt.rcParams["axes.titlesize"], fontweight="bold")
         fig.tight_layout(rect=(0, 0, 1, 0.92))

@@ -27,6 +27,8 @@ dependencies = [
     # engine file and the rest
     "h5py",
     "pyyaml",
+    # Sobol indices by Monte Carlo through the surrogate (uq/sobol_mc.py)
+    "SALib>=1.6",
 ]
 
 [project.optional-dependencies]

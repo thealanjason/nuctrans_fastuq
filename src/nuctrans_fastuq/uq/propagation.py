@@ -47,11 +47,16 @@ def check_settings(settings):
 
 
 def propagate(engine, n_samples, seed, sampling_method="random"):
-    """Sample the inputs and evaluate the surrogate: X [sample, param], mean and std [sample, time, depth], and
-    clipped {"below": [time, depth], "above": [time, depth]}, the fraction of predictions clipped to the training range
-    (log scaling only, else 0)."""
+    """Sample the inputs and evaluate the surrogate: X [sample, param], then mean, std and clipped of evaluate."""
     np.random.seed(seed)  # chaospy draws from the global numpy generator
     x = np.asarray(engine.exp_design.generate_samples(n_samples, sampling_method), dtype=float)
+    return (x, *evaluate(engine, x))
+
+
+def evaluate(engine, x):
+    """The surrogate at the inputs x [sample, param] in physical units: mean and std [sample, time, depth], and
+    clipped {"below": [time, depth], "above": [time, depth]}, the fraction of predictions clipped to the training range
+    (log scaling only, else 0)."""
     mean, std = engine.meta_model.eval_metamodel(x)  # per depth: [sample, time], in the scaled units of the training
     config = getattr(engine, "scaling_config", None)
     fractions = {}
@@ -64,7 +69,7 @@ def propagate(engine, n_samples, seed, sampling_method="random"):
     mean, std = stack(mean), stack(std)
     clipped = {side: stack(fractions[side]) if side in fractions else np.zeros(mean.shape[1:])
                for side in ("below", "above")}
-    return x, mean, std, clipped
+    return mean, std, clipped
 
 
 def write_propagation(engine, path, header, settings):

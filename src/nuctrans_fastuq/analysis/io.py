@@ -36,6 +36,11 @@ def depth_index(data, depth):
     return i, names[i].replace("_", " ") if np.isnan(z[i]) else f"{round(float(z[i]), 2):g} m"
 
 
+def peak_over(data):
+    """"time" or "depth" for a sensitivity file of quantity: peak (indices [param, depth] or [param, time]), else None."""
+    return data.get("over", "time") if data.get("quantity") == "peak" else None
+
+
 def time_value(t):
     """A time for labels: 4 significant digits, short exponent (5e4, 2.5e4, 150)."""
     return f"{t:.4g}".replace("e+0", "e").replace("e+", "e")
