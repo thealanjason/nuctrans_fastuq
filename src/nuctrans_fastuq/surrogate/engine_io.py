@@ -398,12 +398,27 @@ def _write_training(f, engine):
 
 # ---------------------------------------------------------------- PCE part
 
+_SAVABLE_REG_METHODS = ("FastARD", "FastARDExtended")  # pce_reg_method values whose fitted regressors the file holds
+
+
+def check_savable(meta_model):
+    """Raise if save_engine cannot store this surrogate; the runner calls it before training, so an unsupported
+    setting fails at once instead of after the training."""
+    name = type(meta_model).__name__
+    if name != "PCE":
+        raise NotImplementedError(f"Surrogate class '{name}' cannot be saved yet: only PCE.")
+    if meta_model.meta_model_type != "aPCE":
+        raise NotImplementedError(f"PCE type '{meta_model.meta_model_type}' is not supported, only 'aPCE'.")
+    if str(meta_model.dim_red_method).lower() != "no":
+        raise NotImplementedError(f"dim_red_method '{meta_model.dim_red_method}' is not supported.")
+    if str(meta_model.pce_reg_method).lower() not in {m.lower() for m in _SAVABLE_REG_METHODS}:
+        raise NotImplementedError(f"PCE regression method '{meta_model.pce_reg_method}' cannot be saved yet: "
+                                  f"only {' or '.join(_SAVABLE_REG_METHODS)}.")
+
+
 def _write_pce(f, engine):
     meta = engine.meta_model
-    if meta.meta_model_type != "aPCE":
-        raise NotImplementedError(f"PCE type '{meta.meta_model_type}' is not supported, only 'aPCE'.")
-    if meta.dim_red_method.lower() != "no":
-        raise NotImplementedError(f"dim_red_method '{meta.dim_red_method}' is not supported.")
+    check_savable(meta)
 
     g = f.create_group("pce")
     g.attrs["meta_model_type"] = meta.meta_model_type
@@ -418,6 +433,7 @@ def _write_pce(f, engine):
     gp = g.create_group("polycoeffs")
     for j in range(len(meta.par_names)):
         gp.create_dataset(f"p_{j:04d}", data=np.asarray(meta._polycoeffs[f"p_{j + 1}"], dtype=float))
+    _write_regressor_extras(g, meta)  # first: it checks the regressor classes that _write_regressors relies on
 
     # One group per bootstrap key. The depth axis is folded into the time axis: the entries are the
     # (depth, time step) pairs, depth-major, and the offsets index them (n_depths * n_time + 1).
@@ -433,7 +449,6 @@ def _write_pce(f, engine):
             [np.ravel(meta._coeffs_dict[b_key][d][k]) for d, k in pairs]).astype(float))
         if b_key in meta._clf_poly:
             _write_regressors(gb, [meta._clf_poly[b_key][d][k] for d, k in pairs])
-    _write_regressor_extras(g, meta)
 
 
 def _write_regressors(gb, clfs):
@@ -509,7 +524,7 @@ def _save(engine, path, scenario, engine_name, output_qoi, settings):
         f.attrs["engine_name"] = str(engine_name)
         f.attrs["surrogate_type"] = kind
         f.attrs["output_qoi"] = str(output_qoi)
-        f.attrs["qoi_unit"] = (settings or {}).get("qoi", {}).get("unit", "")
+        f.attrs["qoi_unit"] = str(((settings or {}).get("qoi") or {}).get("unit") or "")
         f.attrs["settings_json"] = json.dumps(settings or {}, default=str)
 
         g = f.create_group("coordinates")

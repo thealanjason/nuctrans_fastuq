@@ -370,6 +370,49 @@ def test_check_bootstrap_normalises():
     assert "q10_error" in check_bootstrap(True, (10, 90))["criteria"]
 
 
+def test_no_bootstrap_interval_where_the_criterion_itself_is_undefined():
+    """3 of 40 runs are 0 at the first time step, so the simulator's 5% bound is 0 and q05_error is undefined there.
+    The replicates that happen to draw fewer zeros are defined; their interval was reported, around no estimate."""
+    rng = np.random.default_rng(3)
+    t = np.exp(rng.normal(0, 1, (40, 2))) * 1e-7
+    t[:3, 0] = 0.0
+    p = t * np.exp(rng.normal(0, 0.1, t.shape))
+    p[:3, 0] = 1e-14
+    out = validation_error({"A": t}, {"A": p}, bootstrap={"n_boot": 200, "criteria": ["q05_error", "rmse"]})
+
+    assert np.isnan(out["q05_error"]["A"][0])
+    assert np.isnan(out["q05_error_ci_low"]["A"][0]) and np.isnan(out["q05_error_ci_high"]["A"][0])
+    assert np.isfinite(out["q05_error_ci_low"]["A"][1]) and np.isfinite(out["q05_error_ci_high"]["A"][1])
+    assert np.all(np.isfinite(out["rmse_ci_low"]["A"])) and np.all(np.isfinite(out["rmse_ci_high"]["A"]))
+    assert np.isnan(out["q05_error_ci_undefined"]["A"][0])  # no interval, so no share either
+
+
+def _two_runs_not_arrived():
+    """24 runs, 2 of them still 0 at the first time step: the simulator's 5% bound is just above 0 there."""
+    rng = np.random.default_rng(3)
+    t = rng.lognormal(0, 1, (24, 2))
+    t[:2, 0] = 0.0
+    p = t * rng.normal(1, 0.15, t.shape)
+    p[:2, 0] = 0.02
+    return t, p
+
+
+def test_bootstrap_reports_the_share_of_undefined_replicates():
+    """A replicate that draws 3 or more of the 2 zero runs (about a third of them) has a simulator bound of 0, so its
+    q05_error is undefined and left out of the interval. The share says how many were left out."""
+    t, p = _two_runs_not_arrived()
+    out = validation_error({"A": t}, {"A": p}, bootstrap={"n_boot": 500, "seed": 0, "criteria": ["q05_error", "r2"]})
+    assert np.all(np.isfinite(out["q05_error"]["A"]))
+    share = out["q05_error_ci_undefined"]["A"]
+    assert 0.2 < share[0] < 0.45 and share[1] == 0
+    assert np.all(out["r2_ci_undefined"]["A"] == 0)
+
+
+def test_bootstrap_settings_set_to_null_take_the_defaults():
+    """`seed:` with no value in the YAML is None; int(None) used to stop the run with a TypeError."""
+    assert check_bootstrap({"seed": None, "n_boot": None, "level": None, "criteria": None}) == check_bootstrap(True)
+
+
 def test_std_metrics_still_work_alongside_the_new_criteria():
     rng = np.random.default_rng(9)
     t = rng.random((30, 4))
@@ -534,3 +577,46 @@ def test_bootstrapped_p95_uses_the_exact_band_of_a_log_surrogate():
     assert np.all(exact["P95"]["A"] <= exact["P95_ci_high"]["A"])
     for name in ("norm_error", "DS"):
         assert np.all(np.isfinite(exact[f"{name}_ci_low"]["A"]))
+
+
+def _before_arrival(seed=7):
+    """Three time steps: all zero at the first (before arrival), then a calibrated-ish surrogate."""
+    rng = np.random.default_rng(seed)
+    t = np.exp(rng.normal(0, 1, (200, 3))) * 1e-7
+    t[:, 0] = 0.0
+    p = t * np.exp(rng.normal(0, 0.1, t.shape))
+    std = 0.1 * p + 1e-20  # the surrogate's sigma stays positive where its prediction is 0
+    return t, p, std
+
+
+def test_std_criteria_are_nan_where_the_simulator_values_are_all_zero():
+    """Before arrival P95 comes out 1 and norm_error 0 for any surrogate that also predicts 0, which
+    would flatter the time averages; they are nan there, like R2 and nRMSE."""
+    t, p, std = _before_arrival()
+    out = validation_error({"A": t}, {"A": p}, sim_std={"A": std}, std_metrics=True)
+
+    for name in ("P95", "norm_error", "DS", "r2", "nrmse"):
+        assert np.isnan(out[name]["A"][0]), name
+        assert np.all(np.isfinite(out[name]["A"][1:])), name
+
+
+def test_std_criteria_kept_where_the_simulator_is_constant_but_not_zero():
+    """A constant non-zero output has no R2, but whether the band holds it is still a fair question."""
+    t = np.full((50, 2), 5.0)
+    t[:, 1] = np.exp(np.random.default_rng(8).normal(0, 1, 50))
+    p = np.full_like(t, 3.0)
+    out = validation_error({"A": t}, {"A": p}, sim_std={"A": np.full_like(t, 0.1)}, std_metrics=True)
+
+    assert np.isnan(out["r2"]["A"][0])
+    assert out["P95"]["A"][0] == 0.0  # 5 is far outside 3 -/+ 0.2: informative, so kept
+    assert np.isfinite(out["norm_error"]["A"][0])
+
+
+def test_bootstrapped_std_criteria_are_nan_where_the_simulator_values_are_all_zero():
+    t, p, std = _before_arrival()
+    boot = {"n_boot": 50, "seed": 0, "criteria": ["P95", "norm_error"]}
+    out = validation_error({"A": t}, {"A": p}, sim_std={"A": std}, std_metrics=True, bootstrap=boot)
+
+    for name in ("P95", "norm_error"):
+        assert np.isnan(out[f"{name}_ci_low"]["A"][0]) and np.isnan(out[f"{name}_ci_high"]["A"][0])
+        assert np.all(np.isfinite(out[f"{name}_ci_low"]["A"][1:]))

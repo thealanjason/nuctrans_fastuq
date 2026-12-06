@@ -57,6 +57,13 @@ def _wants(wanted, *names):
     return wanted is None or any(n in wanted for n in names)
 
 
+def _tolerances(mean_t, var_t):
+    """(var_tol, mean_tol): below these the simulator's variance and mean count as 0, relative to this output."""
+    var_tol = REL_EPS * np.nanmax(var_t) if var_t.size else 0.0
+    mean_tol = REL_EPS * np.nanmax(np.abs(mean_t)) if mean_t.size else 0.0
+    return var_tol, mean_tol
+
+
 def _safe_div(num, den, tol):
     """num / |den| where |den| > tol, nan elsewhere (a relative error needs a non-zero reference)."""
     out = np.full(np.shape(num), np.nan, dtype=float)
@@ -102,9 +109,7 @@ def point_metrics(t_mat, p_mat, quantiles=QUANTILES, wanted=None):
     std_t = np.std(t_mat, axis=0)
     std_p = np.std(p_mat, axis=0)
 
-    # tolerances scaled to the magnitude of this output
-    var_tol = REL_EPS * np.nanmax(var_t) if var_t.size else 0.0
-    mean_tol = REL_EPS * np.nanmax(np.abs(mean_t)) if mean_t.size else 0.0
+    var_tol, mean_tol = _tolerances(mean_t, var_t)
 
     out = {}
 
@@ -174,6 +179,8 @@ def std_metrics_for(t_mat, p_mat, sm_std, wanted=None, center=None, band=None):
                 interval, ideal 0.95.
     DS          the Dawid-Sebastiani score; unbounded, lower is better.
 
+    All three are nan where the simulator values are all about 0 (before arrival), like R2 and nRMSE.
+
     Args:
         t_mat, p_mat: arrays [mc_valid, n_obs], simulator and surrogate outputs.
         sm_std: array [mc_valid, n_obs], the surrogate's predictive standard deviation.
@@ -205,6 +212,10 @@ def std_metrics_for(t_mat, p_mat, sm_std, wanted=None, center=None, band=None):
             ds_val = ((center - t_mat) ** 2) / (sm_std ** 2) + np.log(sm_std ** 2)
         out['DS'] = np.nanmean(ds_val, axis=0)
 
+    mean_t, var_t = np.mean(t_mat, axis=0), np.var(t_mat, axis=0)
+    var_tol, mean_tol = _tolerances(mean_t, var_t)
+    for arr in out.values():
+        arr[(var_t <= var_tol) & (np.abs(mean_t) <= mean_tol)] = np.nan
     return out
 
 
@@ -231,6 +242,7 @@ def check_bootstrap(bootstrap, quantiles=QUANTILES):
             f"unknown bootstrap settings: {unknown} (known: {list(_BOOTSTRAP_KEYS)})"
         )
 
+    bootstrap = {k: v for k, v in bootstrap.items() if v is not None}  # null: the default
     n_boot = int(bootstrap.get("n_boot", 2000))
     if n_boot < 2:
         raise ValueError(f"bootstrap n_boot must be at least 2, got {n_boot}")
@@ -260,12 +272,16 @@ def check_bootstrap(bootstrap, quantiles=QUANTILES):
 
 def bootstrap_ci(t_mat, p_mat, criteria, quantiles, n_boot, seed, level, sm_std=None,
                  center=None, band=None):
-    """Percentile bootstrap interval of each named criterion: {name: (low, high)}, each array(n_obs).
+    """Percentile bootstrap interval of each named criterion: {name: (low, high, undefined)}, each array(n_obs).
 
     Rows are resampled in pairs (the same indices for t_mat, p_mat, sm_std, center and
     band), so the interval reflects the surrogate's error, not which inputs were drawn.
     It covers sampling error only, not bias. sm_std is needed only for STD_METRIC_NAMES;
     center and band are those of std_metrics_for.
+
+    undefined is the share of the replicates in which the criterion is undefined (nan), e.g. a percentile
+    error whose replicate drew enough runs at 0 for the simulator's bound to be 0. The interval comes from
+    the other replicates only, so it can be too narrow where this share is not 0.
     """
     rng = np.random.default_rng(seed)
     n = t_mat.shape[0]
@@ -296,7 +312,8 @@ def bootstrap_ci(t_mat, p_mat, criteria, quantiles, n_boot, seed, level, sm_std=
         for name, reps in draws.items():
             arr = np.asarray(reps, dtype=float)
             out[name] = (np.nanpercentile(arr, lo, axis=0),
-                         np.nanpercentile(arr, hi, axis=0))
+                         np.nanpercentile(arr, hi, axis=0),
+                         np.isnan(arr).mean(axis=0))
     return out
 
 
@@ -321,7 +338,8 @@ def validation_error(true_y, sim_y, sim_std=None, std_metrics=False,
             bounds the forward UQ reports.
         bootstrap: None (default) for no resampling, True for the defaults, or a dict
             (see check_bootstrap). Adds "{name}_ci_low" and "{name}_ci_high" for each
-            bootstrapped criterion.
+            bootstrapped criterion, and "{name}_ci_undefined": the share of the replicates
+            in which the criterion is undefined, left out of the interval (see bootstrap_ci).
         pred_mean, pred_interval: dicts, the predictive mean and {key: (lower, upper)}
             central 95% interval for norm_error, DS and P95. Default sim_y and
             sim_y -/+ 1.96 sim_std, exact only for a normal predictive distribution
@@ -353,6 +371,7 @@ def validation_error(true_y, sim_y, sim_std=None, std_metrics=False,
         for name in boot['criteria']:
             criteria_dict[f'{name}_ci_low'] = dict()
             criteria_dict[f'{name}_ci_high'] = dict()
+            criteria_dict[f'{name}_ci_undefined'] = dict()
 
     if std_metrics:
         criteria_dict['norm_error'] = dict()
@@ -392,9 +411,13 @@ def validation_error(true_y, sim_y, sim_std=None, std_metrics=False,
                                boot['n_boot'], boot['seed'], boot['level'],
                                sm_std=sm_std if do_std else None,
                                center=center, band=band)
-            for name, (low, high) in ci.items():
-                criteria_dict[f'{name}_ci_low'][key] = low
-                criteria_dict[f'{name}_ci_high'][key] = high
+            for name, (low, high, share) in ci.items():
+                # no estimate, no interval: where the criterion is undefined (e.g. a simulator bound of 0) the
+                # replicates that happen to be defined would give an interval around nothing
+                undefined = np.isnan(np.asarray(criteria_dict[name][key], dtype=float))
+                criteria_dict[f'{name}_ci_low'][key] = np.where(undefined, np.nan, low)
+                criteria_dict[f'{name}_ci_high'][key] = np.where(undefined, np.nan, high)
+                criteria_dict[f'{name}_ci_undefined'][key] = np.where(undefined, np.nan, share)
 
     if skipped:
         warnings.warn(

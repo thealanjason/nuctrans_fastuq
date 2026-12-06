@@ -30,9 +30,10 @@ def stratigraphy(propagation, layers, path, z_min=None, z_max=None, title=True, 
 
 
 def inputs(propagation, layers, path, rows=None, units=None, title=True, text=None, style=None):
-    """Distribution of the sampled inputs as ridgelines, one panel per property (the last word of a label) with a ridge per layer, coloured from top to bottom; `rows` are (label, index), `units` maps a label to its unit."""
+    """Distribution of the sampled inputs as ridgelines, one panel per property (the last word of a label) with a ridge per layer, coloured from top to bottom; `rows` are (label, index), `units` maps a parameter name (as io.parameter_units gives) or a label to its unit."""
     s, t, k, rc = setup(propagation, style, text, 1)
     X = propagation["input/X"]
+    names, units = [str(n) for n in propagation["axes/parameter_names"]], units or {}
     rows = rows or parameter_rows(propagation["axes/parameter_names"], layers)
     groups = {}
     for label, j in rows:
@@ -61,7 +62,8 @@ def inputs(propagation, layers, path, rows=None, units=None, title=True, text=No
             ax.set(yticks=[(len(group) - 1 - n) * 0.77 for n in range(len(group))], yticklabels=[textwrap.fill(name.replace("/", "/ "), s["wrap"], break_long_words=False) for name, _, _ in group],
                    ylim=(0, None))
             if title:
-                unit = (units or {}).get(group[0][2])
+                _, j, label = group[0]
+                unit = units.get(names[j], units.get(label))
                 ax.set_title(prop.capitalize() + (f" [{unit}]" if unit else ""), loc="left", fontweight="bold")
             ax.tick_params(axis="y", length=0)
             ax.locator_params(axis="x", nbins=3)

@@ -232,45 +232,28 @@ class Experiment:
         """Normalize an interval [val1, val2] to (top, bottom) with top >= bottom."""
         if val1 is None and val2 is None:
             return (None, None)
-
-        if val1 is not None and not self.has_sampled_geometry:
-            from .geometry import resolve_depth
-            try:
-                val1 = float(resolve_depth(val1, self.scenario_dir))
-            except Exception:
-                try:
-                    val1 = float(val1)
-                except (ValueError, TypeError):
-                    pass
-        elif val1 is not None:
-            try:
-                val1 = float(val1)
-            except (ValueError, TypeError):
-                pass
-
-        if val2 is not None and not self.has_sampled_geometry:
-            from .geometry import resolve_depth
-            try:
-                val2 = float(resolve_depth(val2, self.scenario_dir))
-            except Exception:
-                try:
-                    val2 = float(val2)
-                except (ValueError, TypeError):
-                    pass
-        elif val2 is not None:
-            try:
-                val2 = float(val2)
-            except (ValueError, TypeError):
-                pass
-
-        if val1 is not None and val2 is not None:
-            try:
-                f1, f2 = float(val1), float(val2)
-                return (max(f1, f2), min(f1, f2))
-            except (ValueError, TypeError):
-                return (val1, val2)
-
+        val1 = None if val1 is None else self._range_bound(val1)
+        val2 = None if val2 is None else self._range_bound(val2)
+        if isinstance(val1, float) and isinstance(val2, float):
+            return (max(val1, val2), min(val1, val2))
         return (val1, val2)
+
+    def _range_bound(self, val):
+        """A range bound in m: a number, or an interface name of the scenario's geometry. With sampled geometry
+        a name stays a name (data_io then rejects the range: ranges need one depth for every sample)."""
+        try:
+            return float(val)
+        except (ValueError, TypeError):
+            pass
+        if self.has_sampled_geometry:
+            return val
+        from .geometry import resolve_depth
+        try:
+            return float(resolve_depth(val, self.scenario_dir))
+        except KeyError as exc:
+            raise KeyError(
+                f"z_interest range bound '{val}' is not a boundary of scenario '{self.scenario}'. {exc}"
+            ) from None
 
     def _parse_z_config(self):
         """Parse surrogate.z_interest into (discrete_depths_or_names, list_of_ranges)."""
@@ -307,12 +290,15 @@ class Experiment:
 
             if isinstance(item, dict):
                 r = item.get("range") or item.get("interval")
-                if r is not None:
-                    top, bottom = (list(r) + [None, None])[:2]
-                    ranges.append(self._normalize_interval(top, bottom))
-                continue
+                if r is None:
+                    raise KeyError(f"Experiment '{self.name}': the z_interest entry {item!r} needs "
+                                   f"'range: [top, bottom]' (or 'interval').")
+                item = r
 
             if isinstance(item, (list, tuple)):
+                if len(item) > 2:
+                    raise ValueError(f"Experiment '{self.name}': a z_interest range is [top, bottom], got {item!r}. "
+                                     f"List single depths outside the brackets.")
                 top, bottom = (list(item) + [None, None])[:2]
                 ranges.append(self._normalize_interval(top, bottom))
                 continue
@@ -381,13 +367,14 @@ class Experiment:
         """Per-QoI settings: unit, factor, signed, floor (see data_io.QOI_DEFAULT)."""
         if "qoi_floor" in self.surrogate:
             raise ValueError("surrogate.qoi_floor was replaced by surrogate.qoi: {floor: ...}")
-        return {**QOI_DEFAULT, **(self.surrogate.get("qoi") or {})}
+        given = {k: v for k, v in (self.surrogate.get("qoi") or {}).items() if v is not None}  # null: the default
+        return {**QOI_DEFAULT, **given}
 
     @property
     def transform(self):
         """Output transform for training, or None."""
         t = self.surrogate.get("transform")
-        if t in (None, "", "none"):
+        if t is None or t is False or str(t).strip().lower() in ("", "none"):  # YAML reads no/off/false as False
             return None
         return str(t)
 
@@ -482,7 +469,7 @@ class Experiment:
 
         defaults = {
             "type": "aPCE",
-            "reg_method": "OLS",
+            "reg_method": "FastARD",  # engine.h5 holds FastARD and FastARDExtended fits only
             "q_norm": 1.0,
             "degree": [1],
             "dim_red_method": "no",

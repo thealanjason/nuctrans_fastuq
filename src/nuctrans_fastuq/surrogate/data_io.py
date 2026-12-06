@@ -6,8 +6,9 @@ data_io.py - Read the model box's HDF5 files into X and y for the surrogate.
 File layout:
 
     sampled_data/uncertain_parameters/{folder}/{layer}/{property} -> (n_samples,)
-    simulation_results/{qoi}/keys   -> columns x, y, z, t (group "0".."3", or one (n_points, 4) dataset);
-                                       aggregated QoIs: columns label, t
+    simulation_results/{qoi}/keys   -> columns x, y, z, t, or z, t (the coordinates of the model box's
+                                       get_field_component_index, then t; a group "0", "1", ... or one
+                                       (n_points, n_cols) dataset); aggregated QoIs: columns label, t
     simulation_results/{qoi}/values -> (n_points, n_samples)
                                        (n_points, n_samples, n_comp) for Flux
 
@@ -117,6 +118,38 @@ def _nearest(available, requested):
     return int(np.argmin(np.abs(np.asarray(available) - float(requested))))
 
 
+def _select_times(t_all, t_interest):
+    """The time steps of the file (years) nearest to t_interest, or all of them for None.
+
+    Raises when a requested time lies outside the file's time range (e.g. given in seconds) or when two
+    requested times fall on the same time step, instead of silently training on the wrong or a repeated step.
+    """
+    if t_interest is None:
+        return t_all
+    requested = np.atleast_1d(np.asarray(t_interest, dtype=float))
+    tol = 1e-6 * max(abs(t_all.max()), 1.0)
+    outside = requested[(requested < t_all.min() - tol) | (requested > t_all.max() + tol)]
+    if outside.size:
+        raise ValueError(f"t_interest {outside.tolist()} lies outside the time steps of the file, "
+                         f"{t_all.min():g} to {t_all.max():g} years (t_interest is in years).")
+    picked = t_all[[_nearest(t_all, tv) for tv in requested]]
+    if np.unique(picked).size < picked.size:
+        raise ValueError(f"t_interest {requested.tolist()} falls on the time steps {picked.tolist()} years of the "
+                         f"file: two requested times fall on the same time step.")
+    return picked
+
+
+def _depth_and_time(cols):
+    """Depth and time (years) columns of a field QoI's keys.
+
+    The model box writes the coordinates chosen by get_field_component_index, then t: (x, y, z, t) for
+    [0, 1, 2], (z, t) for [2]. So t is the last column and the depth the one before it.
+    """
+    if len(cols) < 2:
+        raise ValueError(f"The keys of a field QoI need a depth and a time column, found {len(cols)} column(s).")
+    return np.asarray(cols[-2], dtype=float), np.asarray(cols[-1], dtype=float) / SECONDS_PER_YEAR
+
+
 def read_key_columns(keys):
     """Key columns as a list of arrays, from either layout of `keys`.
 
@@ -134,11 +167,12 @@ def read_key_columns(keys):
 
 
 def read_response(h5file, output_qoi, z_interest=None, t_interest=None,
-                  flux_component=2):
+                  flux_component=-1):
     """One QoI as {depth_label: array(n_samples, n_timesteps)}.
 
     z_interest / t_interest: None keeps all.
-    flux_component: component of a vector QoI; 2 (z) in 1D.
+    flux_component: component of a vector QoI; -1, the last one, is z (the model box writes the components of
+        get_field_component_index, [0, 1, 2] or [2]).
     Returns (y, t_values), or (None, None) if the file has no results.
     """
     if RESPONSE_KEY not in h5file:
@@ -150,21 +184,19 @@ def read_response(h5file, output_qoi, z_interest=None, t_interest=None,
             f"QoI '{output_qoi}' not in the results. Available: {list(results.keys())}"
         )
 
-    cols = read_key_columns(results[output_qoi]["keys"])    # x, y, z, t
+    cols = read_key_columns(results[output_qoi]["keys"])    # x, y, z, t or z, t
     values = results[output_qoi]["values"][:]    # (n_points, n_samples[, n_comp])
 
     # vector QoI (Flux): keep one component
     if values.ndim == 3:
         values = values[:, :, flux_component]
 
-    z, t = cols[2], cols[3] / SECONDS_PER_YEAR
+    z, t = _depth_and_time(cols)
 
     z_all = np.unique(z)
     t_all = np.unique(t)
 
-    t_keep = t_all if t_interest is None else np.array(
-        [t_all[_nearest(t_all, tv)] for tv in np.atleast_1d(t_interest)]
-    )
+    t_keep = _select_times(t_all, t_interest)
     z_keep = z_all if z_interest is None else np.array(
         [z_all[_nearest(z_all, zv)] for zv in np.atleast_1d(z_interest)]
     )
@@ -205,10 +237,7 @@ def read_response_cell_data(h5file, output_qoi, t_interest=None):
     labels = np.asarray(labels)
     t = np.asarray(t, dtype=float) / SECONDS_PER_YEAR
     values = results[output_qoi]["values"][:]    # (n_points, n_samples)
-    t_all = np.unique(t)
-    t_keep = t_all if t_interest is None else np.array(
-        [t_all[_nearest(t_all, tv)] for tv in np.atleast_1d(t_interest)]
-    )
+    t_keep = _select_times(np.unique(t), t_interest)
 
     n_samples = values.shape[1]
     y = {}
@@ -262,7 +291,7 @@ def resolve_boundary_z(z_name, sample_geometry):
 
 
 def read_response_moving_boundary(h5file, output_qoi, z_interest, param_names, X,
-                                  t_interest=None, flux_component=2):
+                                  t_interest=None, flux_component=-1, interfaces=None):
     """Like read_response(), for cases with sampled geometry (Case2).
 
     Every sample has its own mesh, so one fixed depth is in different layers
@@ -272,6 +301,8 @@ def read_response_moving_boundary(h5file, output_qoi, z_interest, param_names, X
 
     z_interest: boundary names (e.g. 'Host_rock_top') or numeric depths (e.g. -150.0).
     param_names, X: from read_design(), used to get each sample's geometry.
+    interfaces: nominal depth of every interface (geometry.read_interfaces); the interfaces that are not
+        sampled stay at these depths in the model, so a name is resolved against them too.
     Returns (y, t_values) like read_response(), keyed by boundary name or depth string.
     """
     from scipy.interpolate import interp1d
@@ -287,12 +318,9 @@ def read_response_moving_boundary(h5file, output_qoi, z_interest, param_names, X
     if values.ndim == 3:
         values = values[:, :, flux_component]
 
-    z, t = cols[2], cols[3] / SECONDS_PER_YEAR
+    z, t = _depth_and_time(cols)
 
-    t_all = np.unique(t)
-    t_keep = t_all if t_interest is None else np.array(
-        [t_all[_nearest(t_all, tv)] for tv in np.atleast_1d(t_interest)]
-    )
+    t_keep = _select_times(np.unique(t), t_interest)
     n_samples = values.shape[1]
 
     geometry_prefix = "geometry_rock_interface_"
@@ -311,7 +339,8 @@ def read_response_moving_boundary(h5file, output_qoi, z_interest, param_names, X
     y = {str(zname): np.full((n_samples, len(t_keep)), np.nan) for zname in z_interest}
 
     for i in range(n_samples):
-        sample_geometry = {name: float(X[i, col]) for name, col in geometry_cols.items()}
+        sample_geometry = {**(interfaces or {}),
+                           **{name: float(X[i, col]) for name, col in geometry_cols.items()}}
 
         # this sample's mesh: rows that are not NaN
         has_data = ~np.isnan(values[:, i])
@@ -342,7 +371,8 @@ def read_response_moving_boundary(h5file, output_qoi, z_interest, param_names, X
 # --------------------------------------------------------------------------- #
 
 def _filter_depths(y, z_range, z_min_variance, path, discrete_depths=None):
-    """Keep depths inside any interval in z_range, plus any discrete_depths, that vary more than z_min_variance."""
+    """Keep depths inside any interval in z_range, plus any discrete_depths (all depths when neither is given),
+    that vary more than z_min_variance."""
     keys = list(y)
     ranges = []
     if z_range:
@@ -350,9 +380,8 @@ def _filter_depths(y, z_range, z_min_variance, path, discrete_depths=None):
             ranges = list(z_range)
         else:
             ranges = [z_range]
-
     if not ranges and not discrete_depths:
-        return y
+        ranges = [(None, None)]  # no selection: every depth, still filtered by variance below
 
     kept = set()
     numeric_keys = []
@@ -395,7 +424,8 @@ def _filter_depths(y, z_range, z_min_variance, path, discrete_depths=None):
 
     # 3. Variance check
     if z_min_variance is not None:
-        varying = [k for k in kept if np.asarray(y[k]).var(axis=0).max() > z_min_variance]
+        # a depth with NaN is kept, so that the NaN check reports it instead of it vanishing as flat
+        varying = [k for k in kept if not np.asarray(y[k]).var(axis=0).max() <= z_min_variance]
         dropped = len(kept) - len(varying)
         if not varying:
             raise ValueError(
@@ -420,10 +450,23 @@ def _filter_depths(y, z_range, z_min_variance, path, discrete_depths=None):
     return {k: y[k] for k in sorted_keys}
 
 
+def _check_no_nan(y, path):
+    """Raise if an output has NaN values: a failed run, or meshes that differ between the samples."""
+    bad = {key: np.flatnonzero(np.isnan(v).any(axis=1)) for key, v in y.items()}
+    bad = {key: rows for key, rows in bad.items() if rows.size}
+    if bad:
+        samples = sorted(set(np.concatenate(list(bad.values())).tolist()))
+        raise ValueError(
+            f"{path.name}: {len(bad)} of {len(y)} outputs have NaN values, in {len(samples)} sample(s) "
+            f"(first output {next(iter(bad))!r}; samples {samples[:10]}{'...' if len(samples) > 10 else ''}). "
+            f"A failed run gives NaN; so do meshes that differ between samples (sampled geometry), which need "
+            f"the geometry parameters in the sampling config and boundary names or depths in z_interest.")
+
+
 def load_and_extract_data(file_path, output_qoi, z_interest=None, t_interest=None,
-                          transform_config=None, flux_component=2,
+                          transform_config=None, flux_component=-1,
                           param_names=None, qoi=None,
-                          z_range=None, z_min_variance=None, keep_keys=None):
+                          z_range=None, z_min_variance=None, keep_keys=None, interfaces=None):
     """Load an HDF5 file from the model box, formatted for BayesValidRox.
     Args:
         param_names: column order for X, from prepare_data.get_param_names_from_config().
@@ -431,6 +474,7 @@ def load_and_extract_data(file_path, output_qoi, z_interest=None, t_interest=Non
         z_range: (top, bottom) depth window, or list of intervals [(top, bottom), ...]; None = no limit.
         z_min_variance: drop depths that vary less than this.
         keep_keys: exact depths to keep for validation.
+        interfaces: nominal interface depths (geometry.read_interfaces), for sampled geometry.
 
     Returns:
         X           : np.ndarray (n_samples, n_params)
@@ -474,6 +518,11 @@ def load_and_extract_data(file_path, output_qoi, z_interest=None, t_interest=Non
                     f"QoI '{output_qoi}' is aggregated (text keys): z_interest must be "
                     f"null, got {z_interest!r}."
                 )
+            if is_moving_boundary and not cell_data and norm_ranges:
+                raise ValueError(
+                    f"QoI '{output_qoi}' has sampled geometry: depth ranges are not supported there, "
+                    f"list boundary names or depths in surrogate.z_interest instead (got z_range {norm_ranges})."
+                )
             if is_moving_boundary and not cell_data and not z_list:
                 raise KeyError(
                     f"QoI '{output_qoi}' has sampled geometry and needs "
@@ -486,7 +535,7 @@ def load_and_extract_data(file_path, output_qoi, z_interest=None, t_interest=Non
         elif is_moving_boundary:
             y, t_values = read_response_moving_boundary(
                 f, output_qoi, z_list, param_names, X,
-                t_interest=t_interest, flux_component=flux_component
+                t_interest=t_interest, flux_component=flux_component, interfaces=interfaces
             )
         else:
             # If ranges are requested, read all nodes so _filter_depths can slice them.
@@ -517,6 +566,7 @@ def load_and_extract_data(file_path, output_qoi, z_interest=None, t_interest=Non
         elif not cell_data and not is_moving_boundary and (norm_ranges or (z_min_variance is not None and target_z is None)):
             discrete = z_list if norm_ranges else None
             y = _filter_depths(y, norm_ranges, z_min_variance, path, discrete_depths=discrete)
+        _check_no_nan(y, path)  # the outputs used only: NaN at a depth outside the selection does not matter
 
         if transform_config is not None:
             from .scaling import scale_data
@@ -540,9 +590,8 @@ def describe(file_path):
             for q in f[RESPONSE_KEY]:
                 cols = read_key_columns(f[RESPONSE_KEY][q]["keys"])
                 v = f[RESPONSE_KEY][q]["values"]
-                z = np.unique(cols[2])
-                t = np.unique(cols[3])
-                print(f"   {q}: {len(z)} depths x {len(t)} time steps, "
+                where = "labels" if is_cell_data(f, q) else "depths"  # aggregated QoIs: (label, t)
+                print(f"   {q}: {len(np.unique(cols[-2]))} {where} x {len(np.unique(cols[-1]))} time steps, "
                       f"values{v.shape}")
         else:
             print("\nNo model results in this file (sample-only).")

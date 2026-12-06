@@ -20,8 +20,11 @@ def profile(propagation, layers, path, times=None, z_min=None, z_max=None, strat
     idx = np.arange(len(time)) if times is None else [np.abs(time - x).argmin() for x in times]
     if len(idx) > s["max_panels"]:
         raise ValueError(f"profile shows at most {s['max_panels']} times (style max_panels), pass times")
+    if not np.isfinite(z).any():
+        raise ValueError("profile needs depths; the outputs of this file are labels (use timeseries or distribution)")
     z_min, z_max = z.min() if z_min is None else z_min, z.max() if z_max is None else z_max
-    keep = (z >= z_min) & (z <= z_max)
+    keep = np.flatnonzero((z >= z_min) & (z <= z_max))
+    keep = keep[np.argsort(z[keep])]  # in depth order: the band is drawn as one polygon along z
     z = z[keep]
     shown = [(name, min(top, z_max), max(bottom, z_min)) for name, top, bottom in layers if top > z_min and bottom < z_max] if layers is not None else []
     low, median, high = np.percentile(output[:, idx][:, :, keep], [s["band"][0], 50, s["band"][1]], axis=0)
@@ -103,11 +106,12 @@ def timeseries(propagation, layers, path, depth, t_min=None, t_max=None, log_x=F
     keep = (time >= t_min) & (time <= t_max) & (time > 0 if log_x else True)
     time = time[keep]
     low, median, high = np.percentile(output[:, keep, i], [s["band"][0], 50, s["band"][1]], axis=0)
-    finite = z[np.isfinite(z)]
-    pad = max(np.ptp(finite) / 2, 100) if len(finite) else 0
-    lo = (finite.min() - pad if len(finite) else layers[-1][2]) if z_min is None else z_min
-    hi = (finite.max() + pad if len(finite) else layers[0][1]) if z_max is None else z_max
     stratigraphy = stratigraphy and layers is not None
+    if stratigraphy:  # the depth range of the layer column
+        finite = z[np.isfinite(z)]
+        pad = max(np.ptp(finite) / 2, 100) if len(finite) else 0
+        lo = (finite.min() - pad if len(finite) else layers[-1][2]) if z_min is None else z_min
+        hi = (finite.max() + pad if len(finite) else layers[0][1]) if z_max is None else z_max
 
     with plt.rc_context(rc):
         fig, axes = plt.subplots(1, 1 + stratigraphy, squeeze=False, figsize=s["size"], gridspec_kw={"width_ratios": [1.5] * stratigraphy + [4]})
@@ -168,9 +172,11 @@ def distribution(propagation, path, depth, time, threshold=None, ticks=True, leg
     where = t["where"] or where
     n = np.abs(propagation["axes/time"] - time).argmin()
     values = propagation["output/mean"][:, n, i]
-    edges = np.linspace(values.min(), values.max(), s["bins"] + 1)
-    counts, _ = np.histogram(values, bins=edges, density=True)
-    grid = np.linspace(values.min(), values.max(), 400)
+    spread = np.ptp(values) > 0  # all samples equal (e.g. 0 before arrival): no histogram or density to draw
+    if spread:
+        edges = np.linspace(values.min(), values.max(), s["bins"] + 1)
+        counts, _ = np.histogram(values, bins=edges, density=True)
+        grid = np.linspace(values.min(), values.max(), 400)
     low, median, high = np.percentile(values, [s["band"][0], 50, s["band"][1]])
     median_lw = s["median_lw"] * k  # the same as the median of the plot the inset belongs to
     k *= s["linewidth"]
@@ -181,8 +187,9 @@ def distribution(propagation, path, depth, time, threshold=None, ticks=True, leg
             fig, ax = plt.subplots(figsize=s["size"])
             ax.spines[["top", "right"]].set_visible(False)
             ax.ticklabel_format(axis="x", style="sci", scilimits=(-2, 2))
-        ax.bar(edges[:-1], counts, width=np.diff(edges), align="edge", color=s["bar_color"], edgecolor="white", linewidth=k)
-        ax.fill_between(grid, gaussian_kde(values)(grid), color=s["kde_color"], alpha=0.7, lw=0)
+        if spread:
+            ax.bar(edges[:-1], counts, width=np.diff(edges), align="edge", color=s["bar_color"], edgecolor="white", linewidth=k)
+            ax.fill_between(grid, gaussian_kde(values)(grid), color=s["kde_color"], alpha=0.7, lw=0)
         ax.axvline(low, color=s["band_color"], lw=2 * k, label=t["band"].format(low=s["band"][0], high=s["band"][1]))
         ax.axvline(high, color=s["band_color"], lw=2 * k)
         ax.axvline(median, color=s["color"], lw=median_lw, ls="--", label=t["median"])

@@ -59,10 +59,13 @@ def get_params_chaospy(spec: str):
         return [lower_chaos, upper_chaos, float(loc), float(scale)], "truncnorm"
 
     elif dist_name == "lognorm":
+        # scipy's order: lognorm(s, loc, scale)
         s = dist_obj.kwds.get("s", dist_obj.args[0] if len(dist_obj.args) > 0 else None)
-        scale = dist_obj.kwds.get("scale", dist_obj.args[1] if len(dist_obj.args) > 1 else 1.0)
-        loc = dist_obj.kwds.get("loc", dist_obj.args[2] if len(dist_obj.args) > 2 else 0.0)
-        m = scale * np.exp((s**2) / 2)
+        loc = dist_obj.kwds.get("loc", dist_obj.args[1] if len(dist_obj.args) > 1 else 0.0)
+        scale = dist_obj.kwds.get("scale", dist_obj.args[2] if len(dist_obj.args) > 2 else 1.0)
+        # BayesValidRox's lognorm takes the mean and std of an unshifted lognormal. A shifted one (loc != 0) is
+        # matched in mean and std; its support then starts at 0 instead of loc.
+        m = loc + scale * np.exp((s**2) / 2)
         v = (scale**2 * np.exp(s**2)) * (np.exp(s**2) - 1)
         std_dev = np.sqrt(v)
         return [float(m), float(std_dev)], "lognorm"

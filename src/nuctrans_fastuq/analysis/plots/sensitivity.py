@@ -5,7 +5,7 @@ from matplotlib.colors import LogNorm, Normalize
 from matplotlib.ticker import NullFormatter
 
 from . import setup
-from ..io import depth_index, time_label
+from ..io import depth_index, time_label, time_value
 
 
 def sobol_heatmap(sensitivity, path, depth, rows=None, index="ST", log_time=False, log_color=False, grid=True, equal_columns=None, title=True, text=None,
@@ -40,7 +40,7 @@ def sobol_heatmap(sensitivity, path, depth, rows=None, index="ST", log_time=Fals
         ax.set(xlabel=t["time"], title=t["title"].format(where=where, time="").strip() if title else "", yticks=range(len(labels)), yticklabels=[textwrap.fill(label, 2.5 * s["wrap"], break_long_words=False) for label in labels])
         ax.invert_yaxis()
         if few:
-            ax.set(xticks=range(len(time)), xticklabels=[f"{x:.0e}".replace("e+0", "e") for x in time])
+            ax.set(xticks=range(len(time)), xticklabels=[time_value(x) for x in time])
         else:
             ax.set(xscale="log" if log_time else "linear", xlim=(time[0], time[-1]))
             if log_time:

@@ -27,12 +27,22 @@ def depth_labels(data):
 def depth_index(data, depth):
     """Index and label of a depth given by name or in m (nearest)."""
     names, z = list(data["axes/depth"]), data["axes/depth_z"]
-    i = names.index(depth) if isinstance(depth, str) else int(np.abs(z - depth).argmin())
-    return i, names[i].replace("_", " ") if np.isnan(z[i]) else f"{z[i]:.0f} m"
+    if isinstance(depth, str):
+        i = names.index(depth)
+    elif np.isfinite(z).any():
+        i = int(np.nanargmin(np.abs(z - depth)))
+    else:
+        raise ValueError(f"The outputs are labels, not depths: give one of {names}, not {depth!r}.")
+    return i, names[i].replace("_", " ") if np.isnan(z[i]) else f"{round(float(z[i]), 2):g} m"
+
+
+def time_value(t):
+    """A time for labels: 4 significant digits, short exponent (5e4, 2.5e4, 150)."""
+    return f"{t:.4g}".replace("e+0", "e").replace("e+", "e")
 
 
 def time_label(t):
-    return f"t = {t:.0e} yr".replace("e+0", "e")
+    return f"t = {time_value(t)} yr"
 
 
 def read_stratigraphy(path):

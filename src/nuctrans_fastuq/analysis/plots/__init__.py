@@ -14,6 +14,9 @@ STYLE = {"width": 160, "height": None, "font": None, "min_font": 10, "linewidth"
 # words in the figures (where: replaces the depth in the title; title: template of the figure titles from where and the time); quantity, unit and qoi default to the names in the file, the caller overrides any key through `text` (qoi False: no top right text)
 TEXT = {"depth": "Depth [m]", "time": "Time [yr]", "stratigraphy": "Stratigraphy", "sobol": "Sobol {index} index", "where": None, "title": "{where}{time}", "band": "{low}-{high}%", "median": "median", "threshold": "threshold"}
 
+# the plots keep matplotlib's defaults
+_RESET = ("text.usetex", "font.family", "font.serif", "axes.grid", "grid.linestyle", "lines.markersize", "figure.titlesize", "figure.figsize")
+
 
 def setup(data, style, text, aspect):
     """Merge the defaults with `style` and `text`; the width gives the font (at least min_font) and the line widths follow it."""
@@ -22,7 +25,7 @@ def setup(data, style, text, aspect):
     font = s["font"] = s["font"] or max(s["min_font"], BASE_FONT * s["width"] / 25.4 / REFERENCE_WIDTH)
     s["size"] = (s["width"] / 25.4, (s["height"] or aspect * s["width"]) / 25.4)
     k = font / BASE_FONT
-    rc = {"font.size": font, "axes.titlesize": 1.1 * font, "axes.labelsize": font, "xtick.labelsize": 0.9 * font, "ytick.labelsize": 0.9 * font,
+    rc = {**{key: matplotlib.rcParamsDefault[key] for key in _RESET}, "font.size": font, "axes.titlesize": 1.1 * font, "axes.labelsize": font, "xtick.labelsize": 0.9 * font, "ytick.labelsize": 0.9 * font,
           "legend.fontsize": 0.9 * font, "axes.linewidth": 0.8 * k, "patch.linewidth": k, "lines.linewidth": 1.5 * k,
           "xtick.major.width": 0.8 * k, "ytick.major.width": 0.8 * k, "xtick.minor.width": 0.6 * k, "ytick.minor.width": 0.6 * k,
           "xtick.major.size": 3.5 * k, "ytick.major.size": 3.5 * k, "xtick.minor.size": 2 * k, "ytick.minor.size": 2 * k,

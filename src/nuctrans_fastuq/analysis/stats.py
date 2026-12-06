@@ -5,8 +5,29 @@ from .io import depth_index
 HEADER = ("scenario", "engine_name", "surrogate_type", "output_qoi", "qoi_unit", "n_samples", "seed", "created")
 
 
+def _labelled(propagation, labels):
+    """(name, index) per entry of labels: {name: depth in m or output name}, as analysis.labels in scenario.yaml;
+    the other way round, {depth or output name: name}, works too."""
+    outputs = [str(n) for n in propagation["axes/depth"]]
+
+    def output(x):
+        return (isinstance(x, (int, float, np.number)) and not isinstance(x, bool)) or str(x) in outputs
+
+    picks = []
+    for key, value in labels.items():
+        if output(value):
+            name, where = key, value
+        elif output(key):
+            name, where = value, key
+        else:
+            raise ValueError(f"labels: neither {key!r} nor {value!r} is a depth in m or one of the outputs {outputs}")
+        picks.append((str(name), depth_index(propagation, where)[0]))
+    return picks
+
+
 def key_numbers(propagation, sensitivity, rows, labels=None, threshold=None, levels=None, drivers=3):
-    """Per labelled depth (default: the one with the largest peak): the peak over time of every sample, as median and 5-95% range of its magnitude; the main inputs by total Sobol index averaged over time, weighted by the output variance, with the direction of their effect; the exceedance of the threshold."""
+    """Per labelled depth (default: the one with the largest peak): the peak over time of every sample, as median and 5-95% range of its magnitude; the main inputs by total Sobol index averaged over time, weighted by the output variance, with the direction of their effect; the exceedance of the threshold.
+    labels: {name: depth in m or output name}, as analysis.labels in scenario.yaml ({depth: name} works too)."""
     if list(propagation["axes/parameter_names"]) != list(sensitivity["axes/parameter_names"]):
         raise ValueError("propagation and sensitivity files have different parameters")
     if threshold is not None and levels is None:
@@ -15,7 +36,7 @@ def key_numbers(propagation, sensitivity, rows, labels=None, threshold=None, lev
     names = {j: label for label, j in rows}
     peaks = np.take_along_axis(output, np.abs(output).argmax(axis=1)[:, None, :], axis=1)[:, 0, :]  # signed value at each sample's largest magnitude
     if labels:
-        picks = [(name, depth_index(propagation, key)[0]) for key, name in labels.items()]
+        picks = _labelled(propagation, labels)
     else:
         i = int(np.median(np.abs(peaks), axis=0).argmax())
         z = propagation["axes/depth_z"][i]

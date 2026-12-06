@@ -70,7 +70,7 @@ def main():
         z_interest=exp.z_interest,
         t_interest=exp.t_interest,
         seed=exp.seed,
-        transform=exp.surrogate.get("transform"),
+        transform=exp.transform,
         qoi=exp.qoi,
         z_range=exp.z_range,
         z_min_variance=exp.z_min_variance,
@@ -90,7 +90,7 @@ def main():
         "output_qoi": exp.output_qoi,
         "type": exp.surrogate_type,
         "specs": exp.surrogate_specs(),
-        "n_nodes": (exp.n_nodes if exp.n_nodes is not None else len(engine.out_names)),
+        "n_nodes": len(engine.out_names),  # the outputs trained (several names can share one node)
         "z_resolved": list(engine.out_names),
         "qoi": exp.qoi,
         "validation": exp.validation,
