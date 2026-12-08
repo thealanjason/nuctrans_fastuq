@@ -2,6 +2,7 @@
 import pytest
 import yaml
 
+from nuctrans_fastuq.bayesvalidrox import Input
 from nuctrans_fastuq.surrogate.data_io import QOI_DEFAULT
 from nuctrans_fastuq.surrogate.engine_io import _SAVABLE_REG_METHODS
 from nuctrans_fastuq.surrogate.experiment import Experiment
@@ -63,3 +64,13 @@ def test_qoi_settings_left_empty_take_the_defaults(tmp_path):
 
 def test_the_default_regression_can_be_saved(tmp_path):
     assert _exp(tmp_path).pce_options["reg_method"] in _SAVABLE_REG_METHODS
+
+
+@pytest.mark.parametrize("gp_opts, n", [({}, 1), ({"n_bootstrap_itrs": 4}, 4)])
+def test_the_gp_bootstrap_setting_reaches_the_gp(tmp_path, gp_opts, n):
+    """gp_opts.n_bootstrap_itrs used to be left out of the GP, which was then never bootstrapped."""
+    inputs = Input()
+    inputs.add_marginals(name="x", dist_type="unif", parameters=[0, 1])
+    exp = _exp(tmp_path, type="gpe", gp_opts=gp_opts)
+    assert exp.gp_options["n_bootstrap_itrs"] == n  # recorded in the engine file and the manifest
+    assert exp.build_meta_model_opts()(inputs).n_bootstrap_itrs == n

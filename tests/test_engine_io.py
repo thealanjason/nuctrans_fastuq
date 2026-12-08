@@ -151,6 +151,17 @@ def test_a_bootstrapped_pce_comes_back_from_the_file_unchanged(case, method, boo
     assert np.all(np.isfinite(std)) and np.all(std >= 0)
 
 
+@pytest.mark.parametrize("bootstrap_method", ["fast", "normal"])
+@pytest.mark.parametrize("transform", [None, "log"])
+def test_a_bootstrapped_pce_validates_as_well_as_a_single_fit(case, transform, bootstrap_method):
+    # every replicate is fitted to resampled (input, output) pairs; a replicate fitted to the outputs of other inputs
+    # has no skill, and the mean over the replicates then fails the validation (R2 about 0 instead of 0.99)
+    _train(case, lambda inputs: PCE(input_obj=inputs, meta_model_type="aPCE", pce_reg_method="FastARD", pce_deg=[3],
+                                    n_bootstrap_itrs=10, bootstrap_method=bootstrap_method), transform=transform)
+    r2 = json.loads((case / "engine" / "validation_metrics.json").read_text())["r2"]
+    assert np.all(np.array(list(r2.values()), dtype=float) > 0.98)
+
+
 @pytest.mark.parametrize("noisy", [False, True])
 @pytest.mark.parametrize("transform", [None, "log"])
 def test_a_gp_comes_back_from_the_file_unchanged(case, transform, noisy):

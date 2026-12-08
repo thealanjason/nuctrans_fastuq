@@ -488,6 +488,7 @@ class Experiment:
             "gpe_reg_method": "LBFGS",
             "dim_red_method": "no",
             "input_transform": "user",
+            "n_bootstrap_itrs": 1,  # every replicate is a full refit: a GP has no fast bootstrap
         }
         if "kernel" in gp_dict and "kernel_type" not in gp_dict:
             gp_dict["kernel_type"] = gp_dict["kernel"]
@@ -649,6 +650,7 @@ class Experiment:
                 normalize_x_method=gp.get("normalize_x_method", "norm"),
                 dim_red_method=gp.get("dim_red_method", "no"),
                 input_transform=gp.get("input_transform", "user"),
+                n_bootstrap_itrs=gp.get("n_bootstrap_itrs", 1),
             )
 
         # ---- GP (scikit-learn) ----------------------------------------- #
@@ -669,6 +671,7 @@ class Experiment:
                 gpe_reg_method=gp.get("gpe_reg_method", "LBFGS"),
                 dim_red_method=gp.get("dim_red_method", "no"),
                 input_transform=gp.get("input_transform", "user"),
+                n_bootstrap_itrs=gp.get("n_bootstrap_itrs", 1),
             )
 
         # ---- PCE+GP hybrid ---------------------------------------- #

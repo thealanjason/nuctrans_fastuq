@@ -210,7 +210,8 @@ def transform_y(self, y, b_i=0, trafo_type=""):
             y_transform[key] = y[key][self.b_indices]
 
     # Dimensionality reduction with PCA, if specified
-    if trafo_type == "pca":
+    # (elif: with if, the else below ran for 'bootstrap' too and gave back the outputs unresampled)
+    elif trafo_type == "pca":
         y_transform = {}
         for key in y:
             if self.bootstrap_method.lower() == "fast" and b_i > 0:
