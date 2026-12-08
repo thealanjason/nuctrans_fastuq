@@ -14,7 +14,6 @@ BayesValidRox is only imported where it is needed.
 from __future__ import annotations
 
 import json
-import re
 import hashlib
 import subprocess
 from dataclasses import dataclass
@@ -114,18 +113,6 @@ def _hash_files(paths):
     return h.hexdigest()[:12]
 
 
-# Data filenames look like ensemble_results_with_sample_{method}_size{N}_seed{S}.h5;
-# the sampling design is read back from the name.
-_SAMPLE_RE = re.compile(r"sample_(.+?)_size(\d+)_seed(\d+)")
-
-
-
-
-
-
-
-
-
 # --------------------------------------------------------------------------- #
 # Experiment
 # --------------------------------------------------------------------------- #
@@ -190,12 +177,6 @@ class Experiment:
         if self.scenario_folder is not None:
             return Path(self.scenario_folder)
         return self.workflow_dir / "output" / self.scenario
-
-
-    @property
-    def surrogate_setup_dir(self):
-        suffix = f"_{self.node_tag}" if self.node_tag else ""
-        return self.workflow_dir / "output" / f"{self.scenario}{suffix}"
 
     @property
     def model_results_dir(self):
@@ -469,7 +450,7 @@ class Experiment:
 
         defaults = {
             "type": "aPCE",
-            "reg_method": "FastARD",  # engine.h5 holds FastARD and FastARDExtended fits only
+            "reg_method": "FastARD",  # engine.h5 holds the methods of engine_io._SAVABLE_REG_METHODS
             "q_norm": 1.0,
             "degree": [1],
             "dim_red_method": "no",

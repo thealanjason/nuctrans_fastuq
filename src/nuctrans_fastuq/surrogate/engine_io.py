@@ -6,8 +6,11 @@ engine_io.py - Save a trained BayesValidRox Engine as a plain-data HDF5 file, an
 
 The common part (attributes, coordinates, inputs, scaling, training data) is written for every engine. The part
 that depends on the surrogate type is written by a function from _TYPE_WRITERS, so
-a new type (gpe, gpe_torch) is one more function and one more entry; loading is the
+a new type (gpe_torch) is one more function and one more entry; loading is the
 same (_TYPE_READERS, and the build_* functions at the end of this file).
+
+Surrogate types: pce (PCE: aPCE, or classical PCE for the inputs of _CLASSICAL_PCE_DISTS, with any regression of
+_SAVABLE_REG_METHODS) and gpe (GPESkl, scikit-learn GPs).
 """
 import json
 import os
@@ -15,14 +18,19 @@ from pathlib import Path
 
 import h5py
 import numpy as np
+from scipy.linalg import cholesky
 from scipy.stats import gaussian_kde
+from sklearn.gaussian_process import GaussianProcessRegressor, kernels as gp_kernels
 from sklearn.preprocessing import MinMaxScaler, StandardScaler
+from sklearn.utils import check_random_state
 
-from ..bayesvalidrox import Engine, ExpDesigns, Input, PCE, PyLinkForwardModel
+from ..bayesvalidrox import Engine, ExpDesigns, GPESkl, Input, PCE, PyLinkForwardModel
 from ..bayesvalidrox.surrogate_models.input_space import InputSpace
 from ..bayesvalidrox.surrogate_models.meta_model import MetaModel
 
-FORMAT_VERSION = 1
+# Version 1 holds PCEs with FastARD regressors only; version 2 adds the other PCE regressions and GPs. A file that
+# needs nothing of version 2 is still written as version 1, so that older readers keep reading it.
+_READABLE_VERSIONS = (1, 2)
 STR = h5py.string_dtype()
 
 
@@ -256,6 +264,87 @@ def read_packed(node, dict_types=None):
     return _unpack_node(json.loads(_read_scalar(node["structure"][()])), pools, dict_types or {})
 
 
+# ---------------------------------------------------------------- objects (fitted regressors, GPs, kernels, scalers)
+#
+# An object is stored as the dict {REG_CLASS_KEY: its class name, **its attributes}, with the objects in its
+# attributes stored the same way, and written with write_packed. Loading rebuilds only classes of an explicit list,
+# looked up by name: nothing is imported or unpickled from the file. An attribute that is not plain data and not
+# an object of the list raises TypeError when saving, instead of being silently lost.
+
+REG_CLASS_KEY = "__class__"  # in regressor_extras: class name of the fitted regressor
+_PLAIN = (type(None), bool, int, float, str, np.generic, np.ndarray)  # write_packed checks the dtypes
+
+
+def _classes(*classes):
+    return {c.__name__: c for c in classes}
+
+
+# sklearn's GP, its kernels (Product, Sum, ConstantKernel, RBF, WhiteKernel, ...) and the input scalers of GPESkl
+_GP_CLASSES = _classes(GaussianProcessRegressor, MinMaxScaler, StandardScaler,
+                       *(c for c in vars(gp_kernels).values() if isinstance(c, type) and issubclass(c, gp_kernels.Kernel)))
+
+
+def _encode(value, classes, path):
+    """value as plain data: objects of classes become dicts (see above), containers are copied."""
+    if isinstance(value, _PLAIN):
+        return value
+    if isinstance(value, dict):
+        out = type(value)()
+        for k, v in value.items():
+            out[k] = _encode(v, classes, f"{path}/{k}")
+        return out
+    if isinstance(value, (list, tuple)):
+        items = [_encode(v, classes, f"{path}/{i}") for i, v in enumerate(value)]
+        return items if isinstance(value, list) else tuple(items)
+    return _encode_object(value, classes, path)
+
+
+def _encode_object(obj, classes, path, skip=()):
+    """{REG_CLASS_KEY: class name, **attributes}; attributes in skip are left out (the caller stores them)."""
+    name = type(obj).__name__
+    if classes.get(name) is not type(obj):
+        raise TypeError(f"{path}: objects of class {type(obj).__module__}.{name} are not supported")
+    return {REG_CLASS_KEY: name, **{k: _encode(v, classes, f"{path}/{k}") for k, v in vars(obj).items() if k not in skip}}
+
+
+def _decode(value, classes):
+    """The inverse of _encode."""
+    if isinstance(value, dict):
+        if REG_CLASS_KEY in value:
+            attrs = dict(value)
+            name = attrs.pop(REG_CLASS_KEY)
+            if name not in classes:
+                raise ValueError(f"the file holds an object of class {name!r}, which is not one this reader rebuilds")
+            obj = classes[name].__new__(classes[name])  # every attribute is stored: no __init__ needed
+            vars(obj).update({k: _decode(v, classes) for k, v in attrs.items()})
+            return obj
+        out = type(value)()
+        for k, v in value.items():
+            out[k] = _decode(v, classes)
+        return out
+    if isinstance(value, (list, tuple)):
+        items = [_decode(v, classes) for v in value]
+        return items if isinstance(value, list) else tuple(items)
+    return value
+
+
+def _equal(a, b):
+    """True if a and b hold the same values, objects compared by their attributes (arrays exactly, NaN equal)."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_equal(a[k], b[k]) for k in a)
+    if isinstance(a, (list, tuple)):
+        return len(a) == len(b) and all(_equal(x, y) for x, y in zip(a, b))
+    if isinstance(a, (np.ndarray, np.generic)):
+        return np.shape(a) == np.shape(b) and np.array_equal(a, b, equal_nan=np.asarray(a).dtype.kind in "fc")
+    if isinstance(a, float):
+        return a == b or (a != a and b != b)
+    if isinstance(a, _PLAIN):
+        return a == b
+    return a is b or _equal(vars(a), vars(b))
+
+
 # ---------------------------------------------------------------- common part
 
 def _write_seen(g, scaler):
@@ -341,25 +430,14 @@ def _write_spaces(f, engine):
     write_tree(g, "exp_design", _space_dict(engine.exp_design))
 
 
-_META_SKIP = {"input_obj", "input_space", "_polycoeffs", "_clf_poly", "_basis_dict", "_coeffs_dict",
-              "regression_dict", "par_names", "out_names", "first_out"}  # stored elsewhere, or rebuilt by PCE()
+# Attributes of the meta model stored elsewhere, or rebuilt by its constructor, per surrogate type
+_META_SKIP = {
+    "pce": {"input_obj", "input_space", "_polycoeffs", "_clf_poly", "_basis_dict", "_coeffs_dict",
+            "regression_dict", "par_names", "out_names", "first_out"},
+    "gpe": {"input_obj", "input_space", "_gp_poly", "_x_scaler", "par_names", "out_names"},
+}
 _ENGINE_SKIP = {"meta_model", "model", "exp_design", "scaling_config", "out_names"}
 FIRST_OUT_REF = "_clf_poly/b_1"  # marker: this regressor equals the fitted one under pce/
-
-
-def _same_attrs(a, b):
-    """True if two plain-attribute objects hold equal values (arrays compared exactly, NaN equal)."""
-    if vars(a).keys() != vars(b).keys():
-        return False
-    for k, x in vars(a).items():
-        y = vars(b)[k]
-        try:
-            if not np.array_equal(np.asarray(x), np.asarray(y), equal_nan=np.asarray(x).dtype.kind == "f"):
-                return False
-        except TypeError:
-            if x != y:
-                return False
-    return True
 
 
 def _first_out(meta):
@@ -369,16 +447,18 @@ def _first_out(meta):
     for depth, entries in meta.first_out.items():
         out[depth] = []
         for t, entry in enumerate(entries):
-            if not _same_attrs(entry["clf_poly"], meta._clf_poly["b_1"][depth][f"y_{t + 1}"]):
+            if not _equal(entry["clf_poly"], meta._clf_poly["b_1"][depth][f"y_{t + 1}"]):
                 raise NotImplementedError(f"first_out[{depth}][{t}]['clf_poly'] differs from _clf_poly['b_1']")
             out[depth].append({**entry, "clf_poly": FIRST_OUT_REF})
     return out
 
 
-def _write_extras(f, engine):
+def _write_extras(f, engine, kind):
     """Everything not needed to evaluate: bookkeeping, flags, forward-model stub, validation."""
     g = f.create_group("extras")
-    meta = {**_plain_attrs(engine.meta_model, _META_SKIP), "first_out": _first_out(engine.meta_model)}
+    meta = _plain_attrs(engine.meta_model, _META_SKIP[kind])
+    if kind == "pce":
+        meta["first_out"] = _first_out(engine.meta_model)
     write_packed(g, "meta_model", meta)
     write_packed(g, "engine", _plain_attrs(engine, _ENGINE_SKIP))
     model = {**vars(engine.model), "output": vars(engine.model.output)}
@@ -398,25 +478,55 @@ def _write_training(f, engine):
 
 # ---------------------------------------------------------------- PCE part
 
-_SAVABLE_REG_METHODS = ("FastARD", "FastARDExtended")  # pce_reg_method values whose fitted regressors the file holds
+# pce_reg_method values whose fitted regressors the file holds (case does not matter). Left out: EBL and SGDR, which
+# BayesValidRox 2.2.0 gets wrong; the runner refuses them before the training (runner._check_supported).
+_SAVABLE_REG_METHODS = ("FastARD", "FastARDExtended", "OLS", "PINV", "BRR", "ARD", "BCS", "LARS", "LassoLars",
+                        "LassoLarsCV", "OMP", "VBL")
+_SURROGATE_TYPES = {"PCE": "pce", "GPESkl": "gpe"}  # class name -> surrogate_type in the file
+# Input distributions (dist_type, as prepare_data names them) of a classical PCE, meta_model_type "PCE": Legendre
+# polynomials for uniform inputs, Hermite for the others. Left out: gamma, beta, weibull and expon, for which
+# BayesValidRox's InputSpace.transform raises at the start of the training, and marginals given as data (untested).
+_CLASSICAL_PCE_DISTS = ("uniform", "norm", "lognorm", "truncnorm")
+
+
+def has_predictive_std(meta_model):
+    """Whether eval_metamodel gives a predictive std (BayesValidRox's is_gaussian); without one (a PCE by OLS, LARS,
+    OMP, ...) it returns 0."""
+    return bool(getattr(meta_model, "is_gaussian", True))
 
 
 def check_savable(meta_model):
     """Raise if save_engine cannot store this surrogate; the runner calls it before training, so an unsupported
     setting fails at once instead of after the training."""
     name = type(meta_model).__name__
-    if name != "PCE":
-        raise NotImplementedError(f"Surrogate class '{name}' cannot be saved yet: only PCE.")
-    if meta_model.meta_model_type != "aPCE":
-        raise NotImplementedError(f"PCE type '{meta_model.meta_model_type}' is not supported, only 'aPCE'.")
+    if name not in _SURROGATE_TYPES:
+        raise NotImplementedError(f"Surrogate class '{name}' cannot be saved yet: only {' or '.join(_SURROGATE_TYPES)}.")
     if str(meta_model.dim_red_method).lower() != "no":
         raise NotImplementedError(f"dim_red_method '{meta_model.dim_red_method}' is not supported.")
+    if name != "PCE":
+        return
+    kind = str(meta_model.meta_model_type).lower()  # as BayesValidRox compares it
+    if kind not in ("apce", "pce"):
+        raise NotImplementedError(f"PCE type '{meta_model.meta_model_type}' is not supported, only 'aPCE' or 'PCE'.")
+    if kind == "pce":
+        for m in meta_model.input_obj.marginals:
+            if m.dist_type not in _CLASSICAL_PCE_DISTS:
+                raise NotImplementedError(
+                    f"A classical PCE (type 'PCE') takes {', '.join(_CLASSICAL_PCE_DISTS)} inputs only, not "
+                    f"'{m.dist_type}' (parameter '{m.name}'); use type 'aPCE' for these inputs.")
     if str(meta_model.pce_reg_method).lower() not in {m.lower() for m in _SAVABLE_REG_METHODS}:
-        raise NotImplementedError(f"PCE regression method '{meta_model.pce_reg_method}' cannot be saved yet: "
-                                  f"only {' or '.join(_SAVABLE_REG_METHODS)}.")
+        raise NotImplementedError(f"PCE regression method '{meta_model.pce_reg_method}' cannot be saved: "
+                                  f"only {', '.join(_SAVABLE_REG_METHODS)}.")
+
+
+def _pairs(engine):
+    """The (depth, time step key) of every fit, depth-major: the order of the entries in the file."""
+    n_time = len(engine.exp_design.x_values)
+    return [(depth, f"y_{t + 1}") for depth in engine.out_names for t in range(n_time)]
 
 
 def _write_pce(f, engine):
+    """Returns the format version the file needs: 1 if every regressor is of the FastARD family, else 2."""
     meta = engine.meta_model
     check_savable(meta)
 
@@ -433,12 +543,12 @@ def _write_pce(f, engine):
     gp = g.create_group("polycoeffs")
     for j in range(len(meta.par_names)):
         gp.create_dataset(f"p_{j:04d}", data=np.asarray(meta._polycoeffs[f"p_{j + 1}"], dtype=float))
-    _write_regressor_extras(g, meta)  # first: it checks the regressor classes that _write_regressors relies on
 
     # One group per bootstrap key. The depth axis is folded into the time axis: the entries are the
     # (depth, time step) pairs, depth-major, and the offsets index them (n_depths * n_time + 1).
-    n_time = len(engine.exp_design.x_values)
-    pairs = [(depth, f"y_{t + 1}") for depth in engine.out_names for t in range(n_time)]
+    pairs = _pairs(engine)
+    classes = _classes(*meta.regression_dict.values())
+    extras, version = {}, 1
     for b_key in meta._basis_dict:
         gb = g.create_group(b_key)
         basis = [np.asarray(meta._basis_dict[b_key][d][k], dtype=np.int64) for d, k in pairs]
@@ -448,7 +558,19 @@ def _write_pce(f, engine):
         gb.create_dataset("coeffs", data=np.concatenate(
             [np.ravel(meta._coeffs_dict[b_key][d][k]) for d, k in pairs]).astype(float))
         if b_key in meta._clf_poly:
-            _write_regressors(gb, [meta._clf_poly[b_key][d][k] for d, k in pairs])
+            clfs = [meta._clf_poly[b_key][d][k] for d, k in pairs]
+            fast_ard = all(type(c).__name__ in _REG_CLASSES for c in clfs)
+            if fast_ard:  # the version 1 layout: the large arrays as reg_* datasets, the rest in regressor_extras
+                _write_regressors(gb, clfs)
+            else:  # everything in regressor_extras
+                version = 2
+            extras[b_key] = {}
+            for (depth, key), clf in zip(pairs, clfs):
+                path = f"/pce/regressor_extras/{b_key}/{depth}/{key}"
+                extras[b_key].setdefault(depth, []).append(
+                    _regressor_extras(clf) if fast_ard else _encode_object(clf, classes, path))
+    write_packed(g, "regressor_extras", extras)
+    return version
 
 
 def _write_regressors(gb, clfs):
@@ -467,33 +589,72 @@ def _write_regressors(gb, clfs):
 _REG_SKIP = {"coef_", "sigma_", "active_", "_x_mean_", "_x_std"}  # large arrays, stored as reg_* above
 
 
-REG_CLASS_KEY = "__class__"  # in regressor_extras: class name of the fitted regressor
 _REG_CLASSES = {"RegressionFastARD", "RegressionFastARDExtended"}  # the ones the reg_* arrays describe
 
 
 def _regressor_extras(clf):
+    """All other attributes of a fitted FastARD regressor (settings, diagnostics, exact scalar types)."""
     name = type(clf).__name__
     if name not in _REG_CLASSES:
         raise TypeError(f"Regressor class '{name}' is not supported (only {sorted(_REG_CLASSES)}).")
     return {REG_CLASS_KEY: name, **_plain_attrs(clf, _REG_SKIP)}
 
 
-def _write_regressor_extras(g, meta):
-    """All other attributes of the fitted regressors (settings, diagnostics, exact scalar types)."""
-    extras = {b_key: {depth: [_regressor_extras(c) for c in (d[f"y_{t + 1}"] for t in range(len(d)))]
-                      for depth, d in per_depth.items()}
-              for b_key, per_depth in meta._clf_poly.items()}
-    write_packed(g, "regressor_extras", extras)
+# ---------------------------------------------------------------- GP part
+#
+# gpe/b_k/X_train  [sample, param]  the training inputs (scaled), shared by every GP of the bootstrap replicate
+#         y_train  [fit, sample]    each GP's training outputs (normalized if normalize_y)
+#         alpha    [fit, sample]    each GP's dual coefficients: the mean prediction is kernel_(x, X_train) @ alpha
+# gpe/regressors   every other attribute of each GP, with its kernels (packed, {b_key: {depth: [per time step]}})
+# gpe/x_scalers    the input scaler of each bootstrap replicate (packed)
+# The Cholesky factor L_ ([sample, sample] per GP: GBs for a few thousand fits) is not stored: it is computed again
+# when loading, as GaussianProcessRegressor.fit computes it, from kernel_, X_train and alpha (the nugget).
+
+_GP_SKIP = {"X_train_", "y_train_", "alpha_", "L_", "_rng"}  # stored as arrays, or rebuilt by _gaussian_process
 
 
-_TYPE_WRITERS = {"pce": _write_pce}
+def _write_gpe(f, engine):
+    meta = engine.meta_model
+    check_savable(meta)
+
+    g = f.create_group("gpe")  # the arguments of GPESkl(); every attribute is also in extras/meta_model
+    g.attrs["meta_model_type"] = str(meta.meta_model_type)
+    g.attrs["kernel_type"] = str(meta._kernel_type)
+    g.attrs["isotropy"] = bool(meta._kernel_isotropy)
+    g.attrs["noisy"] = bool(meta._kernel_noise)
+    g.attrs["auto_select"] = bool(meta._auto_select)
+    g.attrs["n_restarts"] = int(meta.n_restarts)
+    g.attrs["n_bootstrap_itrs"] = int(meta.n_bootstrap_itrs)
+    write_packed(g, "x_scalers", {b_key: _encode(s, _GP_CLASSES, f"/gpe/x_scalers/{b_key}")
+                                  for b_key, s in meta._x_scaler.items()})
+
+    pairs = _pairs(engine)
+    states = {}
+    for b_key, per_depth in meta._gp_poly.items():
+        gps = [per_depth[d][k] for d, k in pairs]
+        x = gps[0].X_train_
+        if any(not np.array_equal(gp.X_train_, x) for gp in gps):
+            raise NotImplementedError(f"the GPs of {b_key} were trained on different inputs")
+        gb = g.create_group(b_key)
+        gb.create_dataset("X_train", data=x)
+        gb.create_dataset("y_train", data=np.stack([gp.y_train_ for gp in gps]))
+        gb.create_dataset("alpha", data=np.stack([gp.alpha_ for gp in gps]))
+        states[b_key] = {}
+        for (depth, key), gp in zip(pairs, gps):
+            path = f"/gpe/regressors/{b_key}/{depth}/{key}"
+            states[b_key].setdefault(depth, []).append(_encode_object(gp, _GP_CLASSES, path, skip=_GP_SKIP))
+    write_packed(g, "regressors", states)
+    return 2
+
+
+_TYPE_WRITERS = {"pce": _write_pce, "gpe": _write_gpe}  # each returns the format version the file needs
 
 
 def surrogate_type_of(engine):
     """Name of the surrogate type of an Engine, as used in the file."""
     name = type(engine.meta_model).__name__
-    if name == "PCE":
-        return "pce"
+    if name in _SURROGATE_TYPES:
+        return _SURROGATE_TYPES[name]
     raise NotImplementedError(f"Surrogate class '{name}' is not supported yet.")
 
 
@@ -519,7 +680,6 @@ def _save(engine, path, scenario, engine_name, output_qoi, settings):
     kind = surrogate_type_of(engine)
     meta = engine.meta_model
     with h5py.File(path, "w", libver="latest") as f:  # compact object headers, needs HDF5 >= 1.10
-        f.attrs["format_version"] = FORMAT_VERSION
         f.attrs["scenario"] = str(scenario)
         f.attrs["engine_name"] = str(engine_name)
         f.attrs["surrogate_type"] = kind
@@ -535,9 +695,9 @@ def _save(engine, path, scenario, engine_name, output_qoi, settings):
         _write_inputs(f, meta)
         _write_scaling(f, engine.scaling_config)
         _write_spaces(f, engine)
-        _write_extras(f, engine)
+        _write_extras(f, engine, kind)
         _write_training(f, engine)
-        _TYPE_WRITERS[kind](f, engine)
+        f.attrs["format_version"] = _TYPE_WRITERS[kind](f, engine)
 
 
 # ---------------------------------------------------------------- reader (plain data)
@@ -562,8 +722,7 @@ def _read_pce(g, depths, n_params, n_time):
     """Per depth and bootstrap key a list with one dict per time step."""
     out = {"attrs": {k: _attr(v) for k, v in g.attrs.items()},
            "polycoeffs": [g[f"polycoeffs/p_{j:04d}"][()] for j in range(n_params)],
-           "fits": {}}
-    out["fits"] = {depth: {} for depth in depths}
+           "fits": {depth: {} for depth in depths}}
     for b_key in (k for k in g if k.startswith("b_")):
         d = {k: v[()] for k, v in g[b_key].items()}
         to = d["term_offsets"]
@@ -584,11 +743,27 @@ def _read_pce(g, depths, n_params, n_time):
         for b_key, per_depth in read_tree(g["regressor_extras"]).items():
             for depth, entries in per_depth.items():
                 for step, extra in zip(out["fits"][depth][b_key], entries):
-                    step["reg"]["extra"] = extra
+                    step.setdefault("reg", {})["extra"] = extra  # without reg_* arrays: the whole regressor
     return out
 
 
-_TYPE_READERS = {"pce": _read_pce}
+def _read_gpe(g, depths, n_params, n_time):
+    """Per depth and bootstrap key a list with one dict per time step: the stored attributes of the GP ("state")
+    and its arrays."""
+    out = {"attrs": {k: _attr(v) for k, v in g.attrs.items()},
+           "x_scalers": read_tree(g["x_scalers"]),
+           "fits": {depth: {} for depth in depths}}
+    for b_key, per_depth in read_tree(g["regressors"]).items():
+        x, y, alpha = (g[f"{b_key}/{name}"][()] for name in ("X_train", "y_train", "alpha"))
+        x.flags.writeable = False  # one array for every GP of the replicate: no GP may change it
+        for i, depth in enumerate(depths):  # the entries are depth-major: n_time per depth
+            out["fits"][depth][b_key] = [{"state": state, "X_train": x, "y_train": y[i * n_time + t],
+                                          "alpha": alpha[i * n_time + t]}
+                                         for t, state in enumerate(per_depth[depth])]
+    return out
+
+
+_TYPE_READERS = {"pce": _read_pce, "gpe": _read_gpe}
 
 
 def _read_file(path, dict_types=None):
@@ -598,8 +773,9 @@ def _read_file(path, dict_types=None):
     dict_types: see read_tree (for example to get AutoVivification back).
     """
     with h5py.File(path, "r") as f:
-        if f.attrs.get("format_version") != FORMAT_VERSION:
-            raise ValueError(f"{path}: format_version {f.attrs.get('format_version')}, expected {FORMAT_VERSION}")
+        if f.attrs.get("format_version") not in _READABLE_VERSIONS:
+            raise ValueError(f"{path}: format_version {f.attrs.get('format_version')}, "
+                             f"expected one of {list(_READABLE_VERSIONS)}")
         kind = f.attrs["surrogate_type"]
         if kind not in _TYPE_READERS or kind not in f:
             raise ValueError(f"{path}: surrogate type '{kind}' is not supported or its group is missing")
@@ -682,6 +858,8 @@ def build_exp_design(data, inputs):
 
 
 def _regressor(r, classes):
+    if "coef" not in r:  # not of the FastARD family: every attribute is in the extras
+        return _decode(r["extra"], classes)
     extra = dict(r["extra"])
     clf = classes[extra.pop(REG_CLASS_KEY)]()
     clf.coef_, clf.sigma_, clf.active_ = r["coef"], r["sigma"], r["active"]
@@ -701,7 +879,7 @@ def build_pce(data, inputs=None):
                bootstrap_method=a["bootstrap_method"], n_bootstrap_itrs=a["n_bootstrap_itrs"],
                pce_deg=a["pce_deg"], pce_q_norm=a["q_norm"], dim_red_method=a["dim_red_method"],
                input_transform=a["input_transform"])
-    classes = {c.__name__: c for c in meta.regression_dict.values()}
+    classes = _classes(*meta.regression_dict.values())
     meta.par_names = list(data["parameter_names"])
     meta.out_names = list(data["depths"])
     meta._polycoeffs = {f"p_{j + 1}": p for j, p in enumerate(data["pce"]["polycoeffs"])}
@@ -723,6 +901,43 @@ def build_pce(data, inputs=None):
                 raise ValueError(f"unknown first_out reference {entry['clf_poly']!r}")
             entry["clf_poly"] = _regressor(data["pce"]["fits"][depth]["b_1"][t]["reg"], classes)
     return meta
+
+
+def _gaussian_process(step):
+    """A fitted GaussianProcessRegressor from its stored attributes and arrays."""
+    gp = _decode(step["state"], _GP_CLASSES)
+    gp.X_train_, gp.y_train_, gp.alpha_ = step["X_train"], step["y_train"], step["alpha"]
+    gp._rng = check_random_state(gp.random_state)  # as fit sets it
+    # L_ as GaussianProcessRegressor.fit computes it after the optimisation
+    K = gp.kernel_(gp.X_train_)
+    K[np.diag_indices_from(K)] += gp.alpha
+    gp.L_ = cholesky(K, lower=True, check_finite=False)
+    return gp
+
+
+def build_gpe(data, inputs=None):
+    """GPESkl meta model with the fitted GPs filled in, ready for eval_metamodel."""
+    a = data["gpe"]["attrs"]
+    inputs = inputs if inputs is not None else build_input(data)
+    meta = GPESkl(inputs, meta_model_type=a["meta_model_type"], kernel_type=a["kernel_type"],
+                  isotropy=bool(a["isotropy"]), noisy=bool(a["noisy"]), auto_select=bool(a["auto_select"]),
+                  n_restarts=int(a["n_restarts"]), n_bootstrap_itrs=int(a["n_bootstrap_itrs"]))
+    meta.par_names = list(data["parameter_names"])
+    meta.out_names = list(data["depths"])
+    meta.input_space = build_input_space(data, inputs)
+    meta._x_scaler = MetaModel.AutoVivification(
+        {b_key: _decode(s, _GP_CLASSES) for b_key, s in data["gpe"]["x_scalers"].items()})
+    meta._gp_poly = MetaModel.AutoVivification()
+    for depth, fits in data["gpe"]["fits"].items():
+        for b_key, steps in fits.items():
+            for t, step in enumerate(steps):
+                meta._gp_poly[b_key][depth][f"y_{t + 1}"] = _gaussian_process(step)
+    for name, value in data["extras"]["meta_model"].items():
+        setattr(meta, name, value)
+    return meta
+
+
+_TYPE_BUILDERS = {"pce": build_pce, "gpe": build_gpe}
 
 
 _SEEN_TYPES = {"int": int, "float": float, "int64": np.int64, "float64": np.float64}
@@ -762,10 +977,10 @@ def load_engine(path):
 def build_engine(data):
     """Engine with the trained meta model, the training data and the scaling, ready to evaluate."""
     kind = data["attrs"]["surrogate_type"]
-    if kind != "pce":
+    if kind not in _TYPE_BUILDERS:
         raise NotImplementedError(f"surrogate_type '{kind}' is not supported yet")
     inputs = build_input(data)
-    meta = build_pce(data, inputs)
+    meta = _TYPE_BUILDERS[kind](data, inputs)
 
     exp_design = build_exp_design(data, inputs)
 

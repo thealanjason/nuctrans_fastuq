@@ -11,7 +11,6 @@ config.yaml is the surrogate block of the scenario yaml (with the defaults
 applied). All locations are passed in; nothing is looked up by folder layout.
 """
 import argparse
-import sys
 from pathlib import Path
 
 from .experiment import Experiment

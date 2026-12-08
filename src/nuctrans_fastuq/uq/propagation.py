@@ -1,7 +1,7 @@
 """
 Uncertainty propagation through a saved engine: draw input samples, evaluate the surrogate
 and write inputs, predicted mean and predictive std to one HDF5 file (axes under `axes/`,
-a `dims` attribute on every dataset).
+a `dims` attribute on every dataset). The std is NaN for surrogates without one (PCE by OLS, LARS, OMP, ...).
 
     python -m nuctrans_fastuq.uq.propagation --engine engine.h5 --config propagation_opts.yaml --output out.h5
 
@@ -18,7 +18,7 @@ import h5py
 import numpy as np
 import yaml
 
-from ..surrogate.engine_io import load_engine
+from ..surrogate.engine_io import has_predictive_std, load_engine
 from ..surrogate.scaling import clip_scaled, clipped_fraction, descale_prediction, scaled_range
 from .sensitivity import _STR, _dataset, _to_float, read_header
 
@@ -56,7 +56,7 @@ def propagate(engine, n_samples, seed, sampling_method="random"):
 def evaluate(engine, x):
     """The surrogate at the inputs x [sample, param] in physical units: mean and std [sample, time, depth], and
     clipped {"below": [time, depth], "above": [time, depth]}, the fraction of predictions clipped to the training range
-    (log scaling only, else 0)."""
+    (log scaling only, else 0). std is NaN for a surrogate without a predictive std (a PCE by OLS, LARS, OMP, ...)."""
     mean, std = engine.meta_model.eval_metamodel(x)  # per depth: [sample, time], in the scaled units of the training
     config = getattr(engine, "scaling_config", None)
     fractions = {}
@@ -67,6 +67,8 @@ def evaluate(engine, x):
         mean, std = descale_prediction(mean, std, config)
     stack = lambda res: np.stack([np.asarray(res[d], dtype=float) for d in engine.out_names], axis=-1)  # noqa: E731
     mean, std = stack(mean), stack(std)
+    if not has_predictive_std(engine.meta_model):
+        std = np.full_like(mean, np.nan)
     clipped = {side: stack(fractions[side]) if side in fractions else np.zeros(mean.shape[1:])
                for side in ("below", "above")}
     return mean, std, clipped

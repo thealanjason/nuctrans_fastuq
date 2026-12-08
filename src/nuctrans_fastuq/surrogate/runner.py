@@ -14,11 +14,11 @@ from .scaling import (fit_scaling, scale_data, descale_data, descale_prediction,
                       clip_scaled, clipped_fraction, scaled_range, LOG_CLIP_MARGIN)
 from .validation import (QUANTILES, Q_KEY_PATTERN, q_from_key,
                          validation_error)
-from .engine_io import check_savable, save_engine
+from .engine_io import check_savable, has_predictive_std, save_engine
 
 from .data_io import load_and_extract_data
 
-from ..bayesvalidrox import (PyLinkForwardModel, ExpDesigns, Engine)
+from ..bayesvalidrox import (PyLinkForwardModel, ExpDesigns, Engine, GPESkl, PCE)
 
 
 def _build_summary_lines(method, n_tp, t_elapsed, val_metrics, output_names, times=None):
@@ -283,6 +283,31 @@ def _check_outputs_vary(outputs):
     raise ValueError("\n".join(lines))
 
 
+# pce_reg_method values BayesValidRox 2.2.0 gets wrong (case does not matter), with the reason
+_REFUSED_REG_METHODS = {
+    "ebl": "a PCE fitted with EBL cannot be evaluated (EBLinearRegression keeps every basis term, the PCE only its "
+           "nonzero ones)",
+    "sgdr": "BayesValidRox marks an SGDR PCE as giving a predictive std, but the std is always 0",
+}
+
+
+def _check_supported(meta_model):
+    """Raise before the training for a setting BayesValidRox 2.2.0 gets wrong. RQ: scikit-learn's RationalQuadratic
+    has one length scale, but with isotropy False BayesValidRox gives it one per input and the fit fails."""
+    if isinstance(meta_model, PCE):
+        reason = _REFUSED_REG_METHODS.get(str(meta_model.pce_reg_method).lower())
+        if reason:
+            raise ValueError(f"PCE reg_method '{meta_model.pce_reg_method}' is not offered: {reason}. "
+                             "Use another reg_method, such as FastARD.")
+    if isinstance(meta_model, GPESkl):
+        if meta_model._auto_select:
+            raise ValueError("GP auto_select is not offered: it also tries the RQ kernel, which BayesValidRox cannot "
+                             "train with isotropy: false. Set auto_select: false and kernel_type RBF or Matern.")
+        if str(meta_model._kernel_type).upper() == "RQ":
+            raise ValueError("GP kernel_type 'RQ' is not offered: BayesValidRox cannot train it with "
+                             "isotropy: false. Use kernel_type RBF or Matern.")
+
+
 def train_surrogate(
     meta_model_opts,
     exp_design_opts=None,
@@ -423,6 +448,7 @@ def train_surrogate(
         meta_model_opts = meta_model_opts(inputs)
     else:
         meta_model_opts.input_obj = inputs
+    _check_supported(meta_model_opts)  # before training: settings BayesValidRox gets wrong
     check_savable(meta_model_opts)  # before training: engine.h5 can hold only some surrogates
 
     # 5. Experimental design
@@ -507,7 +533,11 @@ def train_surrogate(
             y_std_phys = y_std
             valid_y_phys = valid_y
         val_settings = validation or {}
-        val_metrics = validation_error(true_y=valid_y_phys, sim_y=y_pred_phys, sim_std=y_std_phys, std_metrics=True,
+        # OLS, LARS, OMP, ... give no predictive std (BayesValidRox returns 0): no norm_error, P95 and DS then,
+        # rather than a P95 of 0 from a band of width 0
+        has_std = has_predictive_std(engine.meta_model)
+        val_metrics = validation_error(true_y=valid_y_phys, sim_y=y_pred_phys,
+                                       sim_std=y_std_phys if has_std else None, std_metrics=has_std,
                                        quantiles=val_settings.get("quantiles") or QUANTILES,
                                        bootstrap=val_settings.get("bootstrap"),
                                        pred_mean=pred_mean, pred_interval=pred_interval)
